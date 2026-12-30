@@ -1,8 +1,8 @@
 'use strict';
 
-// Veyra Media Relay Server (Render Free Docker / VPS / Docker).
-// Unlimited stream duration, yt-dlp + bgutil PO-token + Node EJS solver + optional YT_COOKIES_TXT,
-// and TeslaPlay-grade MPEG-TS (format=ts, default) + fMP4 (format=mp4) remux/transcode.
+// Veyra Media Relay Server (Render Free 512MB Docker / VPS).
+// Lean memory footprint (<180MB): tries fast non-EJS YouTube clients (android_vr, ios, tv_embedded)
+// before falling back to PO-token clients, and streams TeslaPlay MPEG-TS (video/mp2t) + fMP4.
 
 const http = require('node:http');
 const fs = require('node:fs');
@@ -79,19 +79,6 @@ function checkBgutil() {
   });
 }
 
-function ytDlpBaseArgs(clientStr) {
-  const args = [
-    '--no-playlist',
-    '--no-warnings',
-    '--js-runtimes', 'node',
-    '--remote-components', 'ejs:github',
-    '--extractor-args', 'youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416',
-    '--extractor-args', `youtube:player_client=${clientStr}`
-  ];
-  if (activeCookiesFile) args.push('--cookies', activeCookiesFile);
-  return args;
-}
-
 function sanitizeDetail(str) {
   return String(str || '')
     .replace(/https?:\/\/[^\s'"]+/g, '<url>')
@@ -109,23 +96,59 @@ function appendOutputMux(args, format, copyVideo, isHls = false) {
   }
 }
 
-// Resolve media URLs with a specific YouTube player_client
-function resolveClient(videoId, clientStr, formatSel) {
+// Fast low-memory clients first (no JS solver, no OOM on 512MB Render Free)
+const YT_STRATEGIES = [
+  {
+    client: 'android_vr',
+    usePot: false,
+    format: 'bestvideo[vcodec^=avc1][height<=720]+bestaudio[acodec^=mp4a]/best[vcodec^=avc1][acodec!=none][height<=720]/best[height<=720]/best'
+  },
+  {
+    client: 'ios',
+    usePot: false,
+    format: 'best[protocol*=m3u8][height<=720]/bestvideo[vcodec^=avc1][height<=720]+bestaudio[acodec^=mp4a]/best[height<=720]/best'
+  },
+  {
+    client: 'android',
+    usePot: false,
+    format: 'bestvideo[vcodec^=avc1][height<=720]+bestaudio[acodec^=mp4a]/best[height<=720]/best'
+  },
+  {
+    client: 'tv_embedded',
+    usePot: true,
+    format: 'bestvideo[vcodec^=avc1][height<=720]+bestaudio[acodec^=mp4a]/best[height<=720]/best'
+  },
+  {
+    client: 'web_safari',
+    usePot: true,
+    format: 'best[protocol*=m3u8][height<=720]/best[height<=720]/best'
+  }
+];
+
+function resolveClient(videoId, strat) {
   return new Promise((resolve, reject) => {
     const args = [
-      ...ytDlpBaseArgs(clientStr),
-      '-j',
-      '-f', formatSel,
-      `https://www.youtube.com/watch?v=${videoId}`
+      '--no-playlist',
+      '--no-warnings',
+      '--no-cache-dir',
+      '--extractor-args', `youtube:player_client=${strat.client}`
     ];
-    execFile('yt-dlp', args, { timeout: 24000, maxBuffer: 6 * 1024 * 1024 }, (err, stdout, stderr) => {
+    if (strat.usePot) {
+      args.push('--extractor-args', 'youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416');
+    } else {
+      args.push('--extractor-args', 'youtube:player_skip=webpage,configs');
+    }
+    if (activeCookiesFile) args.push('--cookies', activeCookiesFile);
+    args.push('-j', '-f', strat.format, `https://www.youtube.com/watch?v=${videoId}`);
+
+    execFile('yt-dlp', args, { timeout: 20000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) return reject(new Error(sanitizeDetail(stderr || err.message)));
       try {
         const info = JSON.parse(stdout);
         const req = info.requested_formats || [];
         if (req.length >= 2) {
           return resolve({
-            client: clientStr,
+            client: strat.client,
             mode: 'split',
             videoUrl: req[0].url,
             audioUrl: req[1].url,
@@ -146,7 +169,7 @@ function resolveClient(videoId, clientStr, formatSel) {
           });
         }
         return resolve({
-          client: clientStr,
+          client: strat.client,
           mode: 'muxed',
           videoUrl: info.url,
           audioUrl: null,
@@ -172,10 +195,9 @@ function resolveClient(videoId, clientStr, formatSel) {
   });
 }
 
-// Verify a resolved stream URL actually returns HTTP 200/206 before handing it to FFmpeg
 async function testStreamUrl(url, headers = {}) {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 8000);
+  const timer = setTimeout(() => ctrl.abort(), 7000);
   try {
     const reqHeaders = { ...headers };
     if (!/\.m3u8/i.test(url)) reqHeaders.Range = 'bytes=0-1023';
@@ -190,14 +212,6 @@ async function testStreamUrl(url, headers = {}) {
   }
 }
 
-const YT_STRATEGIES = [
-  { client: 'web_safari', format: 'best[protocol*=m3u8][height<=720]/best[vcodec^=avc1][acodec!=none][height<=720]/bestvideo[vcodec^=avc1][height<=720]+bestaudio[acodec^=mp4a]/best[height<=720]/best' },
-  { client: 'android_vr', format: 'bestvideo[vcodec^=avc1][height<=720]+bestaudio[acodec^=mp4a]/best[vcodec^=avc1][height<=720]/best[height<=720]/best' },
-  { client: 'ios', format: 'best[protocol*=m3u8][height<=720]/best[height<=720]/best' },
-  { client: 'tv', format: 'bestvideo[vcodec^=avc1][height<=720]+bestaudio[acodec^=mp4a]/best[height<=720]/best' },
-  { client: 'mweb', format: 'bestvideo[vcodec^=avc1][height<=720]+bestaudio[acodec^=mp4a]/18/best[height<=720]/best' }
-];
-
 async function resolveWorkingYouTube(videoId) {
   const cached = ytCache.get(videoId);
   if (cached && cached.exp > Date.now()) return cached.info;
@@ -205,7 +219,7 @@ async function resolveWorkingYouTube(videoId) {
   const log = [];
   for (const strat of YT_STRATEGIES) {
     try {
-      const info = await resolveClient(videoId, strat.client, strat.format);
+      const info = await resolveClient(videoId, strat);
       if (!info?.videoUrl) { log.push(`${strat.client}:no_url`); continue; }
       const probe = await testStreamUrl(info.videoUrl, info.videoHeaders);
       if (!probe.ok) {
@@ -227,7 +241,7 @@ async function resolveWorkingYouTube(videoId) {
     }
   }
 
-  const msg = log.join(' | ').slice(0, 400);
+  const msg = log.join(' | ').slice(0, 420);
   const err = new Error(msg || 'all_clients_failed');
   err.botBlocked = /sign in to confirm|not a bot|login_required|http_403/i.test(msg);
   throw err;
@@ -351,7 +365,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({
       ok: true,
-      engine: 'veyra-relay-render-v4',
+      engine: 'veyra-relay-render-v5',
       formats: ['ts', 'mp4'],
       bgutilUp,
       cookiesLoaded: Boolean(activeCookiesFile)
@@ -373,7 +387,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({
       ok: true,
-      engine: 'veyra-relay-render-v4',
+      engine: 'veyra-relay-render-v5',
       formats: ['ts', 'mp4'],
       bgutilUp,
       cookiesLoaded: Boolean(activeCookiesFile)
@@ -383,14 +397,18 @@ const server = http.createServer(async (req, res) => {
 
   if (type === 'yt-probe') {
     const videoId = (u.searchParams.get('videoId') || 'dQw4w9WgXcQ').trim();
+    const onlyClient = (u.searchParams.get('client') || '').trim();
+    const list = onlyClient ? YT_STRATEGIES.filter(s => s.client === onlyClient) : YT_STRATEGIES.slice(0, 3);
     const results = [];
-    for (const strat of YT_STRATEGIES) {
+    for (const strat of list) {
+      const t0 = Date.now();
       try {
-        const info = await resolveClient(videoId, strat.client, strat.format);
+        const info = await resolveClient(videoId, strat);
         const vp = info.videoUrl ? await testStreamUrl(info.videoUrl, info.videoHeaders) : { ok: false, status: -1 };
         const ap = info.audioUrl ? await testStreamUrl(info.audioUrl, info.audioHeaders) : null;
         results.push({
           client: strat.client,
+          ms: Date.now() - t0,
           ok: vp.ok && (!ap || ap.ok),
           mode: info.mode,
           formatId: info.formatId,
@@ -400,7 +418,7 @@ const server = http.createServer(async (req, res) => {
           audioHttp: ap ? ap.status : null
         });
       } catch (e) {
-        results.push({ client: strat.client, ok: false, error: sanitizeDetail(e.message) });
+        results.push({ client: strat.client, ms: Date.now() - t0, ok: false, error: sanitizeDetail(e.message) });
       }
     }
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -431,7 +449,7 @@ const server = http.createServer(async (req, res) => {
           title: info.title,
           duration: info.duration,
           isLive: info.isLive,
-          source: 'yt-dlp-render-v4'
+          source: 'yt-dlp-render-v5'
         }));
         return;
       }
