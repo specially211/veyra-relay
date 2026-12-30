@@ -1,7 +1,7 @@
 'use strict';
 
 // Veyra Media Relay Server (Render Free Docker / VPS / Docker).
-// Unlimited stream duration, yt-dlp + bgutil PO-token + optional YT_COOKIES_TXT for YouTube,
+// Unlimited stream duration, yt-dlp + bgutil PO-token + Node EJS solver + optional YT_COOKIES_TXT,
 // and TeslaPlay-grade MPEG-TS (format=ts, default) + fMP4 (format=mp4) remux/transcode.
 
 const http = require('node:http');
@@ -79,43 +79,91 @@ function checkBgutil() {
   });
 }
 
-function ytDlpBaseArgs(extra = []) {
+function ytDlpBaseArgs(clientStr) {
   const args = [
     '--no-playlist',
     '--no-warnings',
     '--js-runtimes', 'node',
+    '--remote-components', 'ejs:github',
     '--extractor-args', 'youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416',
-    ...extra
+    '--extractor-args', `youtube:player_client=${clientStr}`
   ];
   if (activeCookiesFile) args.push('--cookies', activeCookiesFile);
   return args;
 }
 
-function runYtDlpInfoAttempt(videoId, extraArgs) {
+function sanitizeDetail(str) {
+  return String(str || '')
+    .replace(/https?:\/\/[^\s'"]+/g, '<url>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(-280);
+}
+
+function appendOutputMux(args, format, copyVideo, isHls = false) {
+  if (format === 'mp4') {
+    args.push('-f', 'mp4', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-frag_duration', '1000000', 'pipe:1');
+  } else {
+    if (copyVideo && !isHls) args.push('-bsf:v', 'h264_mp4toannexb');
+    args.push('-f', 'mpegts', '-mpegts_flags', '+resend_headers+initial_discontinuity', 'pipe:1');
+  }
+}
+
+// Resolve media URLs with a specific YouTube player_client
+function resolveClient(videoId, clientStr, formatSel) {
   return new Promise((resolve, reject) => {
     const args = [
-      ...ytDlpBaseArgs(extraArgs),
+      ...ytDlpBaseArgs(clientStr),
       '-j',
-      '-f', 'best[vcodec^=avc1][acodec!=none][height<=720]/best[acodec!=none][height<=720]/18/bestvideo[vcodec^=avc1][height<=720]+bestaudio[acodec^=mp4a]/best',
+      '-f', formatSel,
       `https://www.youtube.com/watch?v=${videoId}`
     ];
-
-    execFile('yt-dlp', args, { timeout: 22000, maxBuffer: 6 * 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err) {
-        const msg = String(stderr || err.message || 'yt-dlp error').trim().split('\n').slice(-2).join(' | ');
-        return reject(new Error(msg));
-      }
+    execFile('yt-dlp', args, { timeout: 24000, maxBuffer: 6 * 1024 * 1024 }, (err, stdout, stderr) => {
+      if (err) return reject(new Error(sanitizeDetail(stderr || err.message)));
       try {
         const info = JSON.parse(stdout);
+        const req = info.requested_formats || [];
+        if (req.length >= 2) {
+          return resolve({
+            client: clientStr,
+            mode: 'split',
+            videoUrl: req[0].url,
+            audioUrl: req[1].url,
+            videoUa: req[0].http_headers?.['User-Agent'] || info.http_headers?.['User-Agent'] || '',
+            audioUa: req[1].http_headers?.['User-Agent'] || info.http_headers?.['User-Agent'] || '',
+            videoHeaders: req[0].http_headers || info.http_headers || {},
+            audioHeaders: req[1].http_headers || info.http_headers || {},
+            videoProtocol: req[0].protocol || '',
+            audioProtocol: req[1].protocol || '',
+            vcodec: req[0].vcodec || '',
+            acodec: req[1].acodec || '',
+            videoIsH264: /avc1|h264/i.test(req[0].vcodec || ''),
+            audioIsAac: /mp4a/i.test(req[1].acodec || ''),
+            formatId: `${req[0].format_id}+${req[1].format_id}`,
+            title: info.title || '',
+            duration: Number(info.duration || 0) || 0,
+            isLive: Boolean(info.is_live)
+          });
+        }
         return resolve({
-          title: info.title || '',
-          duration: Number(info.duration || 0) || 0,
-          isLive: Boolean(info.is_live),
+          client: clientStr,
+          mode: 'muxed',
+          videoUrl: info.url,
+          audioUrl: null,
+          videoUa: info.http_headers?.['User-Agent'] || '',
+          audioUa: '',
+          videoHeaders: info.http_headers || {},
+          audioHeaders: {},
+          videoProtocol: info.protocol || '',
+          audioProtocol: '',
           vcodec: info.vcodec || '',
           acodec: info.acodec || '',
-          protocol: info.protocol || '',
+          videoIsH264: /avc1|h264/i.test(info.vcodec || 'avc1'),
+          audioIsAac: /mp4a|aac/i.test(info.acodec || 'mp4a'),
           formatId: info.format_id || '',
-          extraArgs
+          title: info.title || '',
+          duration: Number(info.duration || 0) || 0,
+          isLive: Boolean(info.is_live)
         });
       } catch (e) {
         reject(e);
@@ -124,155 +172,114 @@ function runYtDlpInfoAttempt(videoId, extraArgs) {
   });
 }
 
-async function resolveYtInfo(videoId) {
+// Verify a resolved stream URL actually returns HTTP 200/206 before handing it to FFmpeg
+async function testStreamUrl(url, headers = {}) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const reqHeaders = { ...headers };
+    if (!/\.m3u8/i.test(url)) reqHeaders.Range = 'bytes=0-1023';
+    const r = await fetch(url, { headers: reqHeaders, redirect: 'follow', signal: ctrl.signal });
+    const ok = r.status >= 200 && r.status < 300;
+    try { await r.body?.cancel(); } catch {}
+    return { ok, status: r.status };
+  } catch (e) {
+    return { ok: false, status: 0, err: e.message };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const YT_STRATEGIES = [
+  { client: 'web_safari', format: 'best[protocol*=m3u8][height<=720]/best[vcodec^=avc1][acodec!=none][height<=720]/bestvideo[vcodec^=avc1][height<=720]+bestaudio[acodec^=mp4a]/best[height<=720]/best' },
+  { client: 'android_vr', format: 'bestvideo[vcodec^=avc1][height<=720]+bestaudio[acodec^=mp4a]/best[vcodec^=avc1][height<=720]/best[height<=720]/best' },
+  { client: 'ios', format: 'best[protocol*=m3u8][height<=720]/best[height<=720]/best' },
+  { client: 'tv', format: 'bestvideo[vcodec^=avc1][height<=720]+bestaudio[acodec^=mp4a]/best[height<=720]/best' },
+  { client: 'mweb', format: 'bestvideo[vcodec^=avc1][height<=720]+bestaudio[acodec^=mp4a]/18/best[height<=720]/best' }
+];
+
+async function resolveWorkingYouTube(videoId) {
   const cached = ytCache.get(videoId);
   if (cached && cached.exp > Date.now()) return cached.info;
 
-  const strategies = [
-    ['--extractor-args', 'youtube:player_client=android_vr,ios,tv_embedded,mweb,web'],
-    ['--impersonate', 'chrome', '--extractor-args', 'youtube:player_client=web_safari,mweb,web']
-  ];
-
-  const errors = [];
-  for (const extra of strategies) {
+  const log = [];
+  for (const strat of YT_STRATEGIES) {
     try {
-      const info = await runYtDlpInfoAttempt(videoId, extra);
-      if (info) {
-        ytCache.set(videoId, { info, exp: Date.now() + 180000 });
-        if (ytCache.size > 100) ytCache.delete(ytCache.keys().next().value);
-        return info;
+      const info = await resolveClient(videoId, strat.client, strat.format);
+      if (!info?.videoUrl) { log.push(`${strat.client}:no_url`); continue; }
+      const probe = await testStreamUrl(info.videoUrl, info.videoHeaders);
+      if (!probe.ok) {
+        log.push(`${strat.client}(${info.formatId}):http_${probe.status}`);
+        continue;
       }
+      if (info.audioUrl) {
+        const ap = await testStreamUrl(info.audioUrl, info.audioHeaders);
+        if (!ap.ok) {
+          log.push(`${strat.client}(audio):http_${ap.status}`);
+          continue;
+        }
+      }
+      ytCache.set(videoId, { info, exp: Date.now() + 180000 });
+      if (ytCache.size > 100) ytCache.delete(ytCache.keys().next().value);
+      return info;
     } catch (e) {
-      errors.push(e.message);
+      log.push(`${strat.client}:${sanitizeDetail(e.message).slice(0, 90)}`);
     }
   }
-  const err = new Error(errors.join(' || ').slice(0, 360));
-  err.botBlocked = /sign in to confirm|not a bot|login_required|cookies/i.test(err.message);
+
+  const msg = log.join(' | ').slice(0, 400);
+  const err = new Error(msg || 'all_clients_failed');
+  err.botBlocked = /sign in to confirm|not a bot|login_required|http_403/i.test(msg);
   throw err;
 }
 
-function sanitizeDetail(str) {
-  return String(str || '')
-    .replace(/https?:\/\/[^\s'"]+/g, '<url>')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(-260);
+function formatFfmpegHeaders(headers = {}) {
+  const lines = [];
+  for (const [k, v] of Object.entries(headers)) {
+    if (!v || /^user-agent$/i.test(k) || /^accept-encoding$/i.test(k)) continue;
+    lines.push(`${k}: ${String(v).replace(/[\r\n]+/g, ' ')}`);
+  }
+  return lines.length ? lines.join('\r\n') + '\r\n' : '';
 }
 
-function appendOutputMux(args, format, copyVideo) {
-  if (format === 'mp4') {
-    args.push('-f', 'mp4', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-frag_duration', '1000000', 'pipe:1');
-  } else {
-    if (copyVideo) args.push('-bsf:v', 'h264_mp4toannexb');
-    args.push('-f', 'mpegts', '-mpegts_flags', '+resend_headers+initial_discontinuity', 'pipe:1');
-  }
-}
+function buildYouTubeFfmpegArgs(info, { start = 0, format = 'ts', doTranscode = false } = {}) {
+  const args = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-fflags', '+genpts+discardcorrupt'];
+  const vHls = /m3u8/i.test(info.videoProtocol || '') || /\.m3u8/i.test(info.videoUrl || '');
+  const aHls = /m3u8/i.test(info.audioProtocol || '') || /\.m3u8/i.test(info.audioUrl || '');
 
-// Pipe `yt-dlp -o -` directly into `ffmpeg -i pipe:0` so yt-dlp itself handles googlevideo.com auth,
-// PO-tokens, TLS fingerprint, range chunks, and throttling without 403 Forbidden errors.
-function pipeYouTubeViaYtDlp(req, res, videoId, { format = 'ts', start = 0, transcode = false, duration = 0, attemptIdx = 0 } = {}) {
-  const clientSets = [
-    ['--extractor-args', 'youtube:player_client=android_vr,mweb,web'],
-    ['--impersonate', 'chrome', '--extractor-args', 'youtube:player_client=web_safari,ios,tv_embedded']
-  ];
-  const extra = clientSets[attemptIdx] || clientSets[0];
-
-  // Muxed progressive/HLS H.264+AAC streams can be piped cleanly as a single stream via `yt-dlp -o -`
-  const formatSel = 'best[vcodec^=avc1][acodec!=none][height<=720]/best[acodec!=none][height<=720]/18/best[vcodec^=avc1][acodec!=none]/best';
-  const ytArgs = [
-    ...ytDlpBaseArgs(extra),
-    '-f', formatSel,
-    '--no-part',
-    '--retries', '3',
-    '-o', '-',
-    `https://www.youtube.com/watch?v=${videoId}`
-  ];
-
-  const ffArgs = [
-    '-hide_banner', '-loglevel', 'error', '-nostdin',
-    '-fflags', '+genpts+discardcorrupt', '-err_detect', 'ignore_err',
-    '-i', 'pipe:0'
-  ];
-  if (start > 0) ffArgs.push('-ss', String(start));
-  ffArgs.push('-map', '0:V:0', '-map', '0:a:0?', '-sn', '-dn', '-max_muxing_queue_size', '1024');
-  if (transcode) {
-    ffArgs.push('-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-threads', '1', '-pix_fmt', 'yuv420p', '-vf', "scale='min(854,iw)':-2", '-crf', '24', '-g', '48');
-  } else {
-    ffArgs.push('-c:v', 'copy');
-  }
-  ffArgs.push('-c:a', 'aac', '-ac', '2', '-ar', '48000', '-b:a', '128k');
-  appendOutputMux(ffArgs, format, !transcode);
-
-  const yt = spawn('yt-dlp', ytArgs, { stdio: ['ignore', 'pipe', 'pipe'] });
-  const ff = spawn('ffmpeg', ffArgs, { stdio: ['pipe', 'pipe', 'pipe'] });
-  yt.stdout.pipe(ff.stdin);
-  ff.stdin.on('error', () => {});
-
-  const contentType = format === 'mp4' ? 'video/mp4' : 'video/mp2t';
-  let started = false;
-  let ended = false;
-  let ytErr = '';
-  let ffErr = '';
-
-  const kill = () => {
-    if (ended) return;
-    ended = true;
-    try { yt.stdout.unpipe(ff.stdin); } catch {}
-    try { yt.kill('SIGKILL'); } catch {}
-    try { ff.kill('SIGKILL'); } catch {}
+  const pushInput = (url, ua, hdrObj, isHls) => {
+    if (start > 0 && !info.isLive) args.push('-ss', String(start));
+    if (ua) args.push('-user_agent', ua);
+    const hdrStr = formatFfmpegHeaders(hdrObj);
+    if (hdrStr) args.push('-headers', hdrStr);
+    args.push('-tls_verify', '0');
+    if (!isHls) args.push('-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '3');
+    args.push('-i', url);
   };
-  req.on('close', kill);
-  res.on('close', kill);
 
-  yt.stderr.on('data', d => { if (ytErr.length < 2048) ytErr += d.toString('utf8'); });
-  ff.stderr.on('data', d => { if (ffErr.length < 2048) ffErr += d.toString('utf8'); });
+  if (info.mode === 'split') {
+    pushInput(info.videoUrl, info.videoUa, info.videoHeaders, vHls);
+    pushInput(info.audioUrl, info.audioUa, info.audioHeaders, aHls);
+    args.push('-map', '0:V:0', '-map', '1:a:0', '-sn', '-dn', '-max_muxing_queue_size', '1024');
+  } else {
+    pushInput(info.videoUrl, info.videoUa, info.videoHeaders, vHls);
+    args.push('-map', '0:V:0', '-map', '0:a:0?', '-sn', '-dn', '-max_muxing_queue_size', '1024');
+  }
 
-  ff.stdout.on('data', chunk => {
-    if (ended) return;
-    if (!started) {
-      started = true;
-      res.writeHead(200, {
-        'Content-Type': contentType,
-        'Cache-Control': 'no-store, no-transform',
-        'Access-Control-Allow-Origin': ALLOWED_ORIGIN,
-        'Access-Control-Expose-Headers': 'X-Veyra-Relay, X-Veyra-Duration',
-        'X-Veyra-Relay': `render-yt-pipe-${format}-${transcode ? 'h264' : 'copy'}`,
-        ...(duration > 0 ? { 'X-Veyra-Duration': String(Math.round(duration)) } : {})
-      });
-    }
-    if (!res.write(chunk)) {
-      ff.stdout.pause();
-      res.once('drain', () => { if (!ended) ff.stdout.resume(); });
-    }
-  });
+  if (doTranscode) {
+    args.push('-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-threads', '1', '-pix_fmt', 'yuv420p', '-vf', "scale='min(854,iw)':-2", '-crf', '24', '-g', '48');
+  } else {
+    args.push('-c:v', 'copy');
+  }
 
-  ff.on('close', () => {
-    const wasEnded = ended;
-    kill();
-    req.off('close', kill);
-    res.off('close', kill);
-    if (!started && !res.headersSent && !wasEnded) {
-      const detail = sanitizeDetail(`${ytErr} | ${ffErr}`);
-      console.error(`[relay] yt pipe failed (attempt=${attemptIdx}, transcode=${transcode}): ${detail}`);
-      if (!transcode && /h264_mp4toannexb|codec|invalid data|bitstream/i.test(ffErr)) {
-        return pipeYouTubeViaYtDlp(req, res, videoId, { format, start, transcode: true, duration, attemptIdx });
-      }
-      if (attemptIdx + 1 < clientSets.length) {
-        return pipeYouTubeViaYtDlp(req, res, videoId, { format, start, transcode, duration, attemptIdx: attemptIdx + 1 });
-      }
-      const blocked = /sign in to confirm|not a bot|login_required|403/i.test(detail);
-      res.writeHead(blocked ? 503 : 502, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': ALLOWED_ORIGIN });
-      res.end(JSON.stringify({
-        ok: false,
-        error: blocked ? 'youtube_blocked' : 'yt_pipe_failed',
-        fallbackIframe: true,
-        message: 'YouTube stream kon niet worden gestart.',
-        detail
-      }));
-    } else if (!res.writableEnded) {
-      res.end();
-    }
-  });
+  if (info.audioIsAac && !aHls && !vHls) {
+    args.push('-c:a', 'copy');
+  } else {
+    args.push('-c:a', 'aac', '-ac', '2', '-ar', '48000', '-b:a', '128k');
+  }
+
+  appendOutputMux(args, format, !doTranscode, vHls);
+  return args;
 }
 
 function pipeStream(req, res, args, tag, { format = 'ts', duration = 0, fallbackArgs = null, fallbackTag = '' } = {}) {
@@ -321,6 +328,7 @@ function pipeStream(req, res, args, tag, { format = 'ts', duration = 0, fallback
       res.end(JSON.stringify({
         ok: false,
         error: 'ffmpeg_failed',
+        fallbackIframe: true,
         message: 'Stream kon niet worden gestart.',
         detail: sanitizeDetail(stderrBuf)
       }));
@@ -343,7 +351,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({
       ok: true,
-      engine: 'veyra-relay-render',
+      engine: 'veyra-relay-render-v4',
       formats: ['ts', 'mp4'],
       bgutilUp,
       cookiesLoaded: Boolean(activeCookiesFile)
@@ -365,7 +373,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({
       ok: true,
-      engine: 'veyra-relay-render',
+      engine: 'veyra-relay-render-v4',
       formats: ['ts', 'mp4'],
       bgutilUp,
       cookiesLoaded: Boolean(activeCookiesFile)
@@ -373,7 +381,34 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (type === 'youtube-info') {
+  if (type === 'yt-probe') {
+    const videoId = (u.searchParams.get('videoId') || 'dQw4w9WgXcQ').trim();
+    const results = [];
+    for (const strat of YT_STRATEGIES) {
+      try {
+        const info = await resolveClient(videoId, strat.client, strat.format);
+        const vp = info.videoUrl ? await testStreamUrl(info.videoUrl, info.videoHeaders) : { ok: false, status: -1 };
+        const ap = info.audioUrl ? await testStreamUrl(info.audioUrl, info.audioHeaders) : null;
+        results.push({
+          client: strat.client,
+          ok: vp.ok && (!ap || ap.ok),
+          mode: info.mode,
+          formatId: info.formatId,
+          protocol: info.videoProtocol,
+          vcodec: info.vcodec,
+          videoHttp: vp.status,
+          audioHttp: ap ? ap.status : null
+        });
+      } catch (e) {
+        results.push({ client: strat.client, ok: false, error: sanitizeDetail(e.message) });
+      }
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ ok: results.some(r => r.ok), videoId, results }));
+    return;
+  }
+
+  if (type === 'youtube' || type === 'youtube-info') {
     const videoId = (u.searchParams.get('videoId') || '').trim();
     if (!YOUTUBE_ID_RE.test(videoId)) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -381,26 +416,44 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     try {
-      const info = await resolveYtInfo(videoId);
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, videoId, ...info, source: 'yt-dlp-render' }));
+      const info = await resolveWorkingYouTube(videoId);
+      if (type === 'youtube-info') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({
+          ok: true,
+          videoId,
+          client: info.client,
+          mode: info.mode,
+          formatId: info.formatId,
+          vcodec: info.vcodec,
+          acodec: info.acodec,
+          protocol: info.videoProtocol,
+          title: info.title,
+          duration: info.duration,
+          isLive: info.isLive,
+          source: 'yt-dlp-render-v4'
+        }));
+        return;
+      }
+      const needTranscode = transcode || !info.videoIsH264;
+      const primary = buildYouTubeFfmpegArgs(info, { start, format, doTranscode: needTranscode });
+      const fallback = needTranscode ? null : buildYouTubeFfmpegArgs(info, { start, format, doTranscode: true });
+      pipeStream(req, res, primary, `render-yt-${info.client}-${format}`, {
+        format,
+        duration: info.duration,
+        fallbackArgs: fallback,
+        fallbackTag: `render-yt-${info.client}-${format}-h264`
+      });
     } catch (e) {
       res.writeHead(e.botBlocked ? 503 : 502, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: e.botBlocked ? 'youtube_blocked' : 'ytdlp_failed', fallbackIframe: true, message: e.message }));
+      res.end(JSON.stringify({
+        ok: false,
+        error: e.botBlocked ? 'youtube_blocked' : 'ytdlp_failed',
+        fallbackIframe: true,
+        message: 'YouTube stream kon niet worden opgelost.',
+        detail: e.message
+      }));
     }
-    return;
-  }
-
-  if (type === 'youtube') {
-    const videoId = (u.searchParams.get('videoId') || '').trim();
-    if (!YOUTUBE_ID_RE.test(videoId)) {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'invalid_video_id' }));
-      return;
-    }
-    const cached = ytCache.get(videoId);
-    const dur = cached?.info?.duration || 0;
-    pipeYouTubeViaYtDlp(req, res, videoId, { format, start, transcode, duration: dur });
     return;
   }
 
