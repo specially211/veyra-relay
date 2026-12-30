@@ -1,6 +1,6 @@
 'use strict';
 
-// Veyra Media Relay Server (Hugging Face Docker Space / VPS / Docker).
+// Veyra Media Relay Server (Render Free Docker / VPS / Docker).
 // Unlimited stream duration, yt-dlp + bgutil PO-token + optional YT_COOKIES_TXT for YouTube,
 // and TeslaPlay-grade MPEG-TS (format=ts, default) + fMP4 (format=mp4) remux/transcode.
 
@@ -16,7 +16,6 @@ const YOUTUBE_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const VLC_UA = 'VLC/3.0.20 LibVLC/3.0.20';
 const COOKIES_PATH = '/tmp/yt-cookies.txt';
 
-// Write optional YouTube cookies secret to /tmp/yt-cookies.txt (set YT_COOKIES_TXT or YT_COOKIES_B64 in HF Space Secrets)
 function loadCookiesFile() {
   const raw = process.env.YT_COOKIES_TXT || process.env.COOKIES_TXT || '';
   const b64 = process.env.YT_COOKIES_B64 || '';
@@ -76,7 +75,7 @@ function runYtDlpAttempt(videoId, extraArgs) {
       '--no-warnings',
       '--js-runtimes', 'node',
       '-j',
-      '-f', 'bestvideo[vcodec^=avc1][height<=720]+bestaudio[acodec^=mp4a]/bestvideo[vcodec^=avc1][height<=1080]+bestaudio[acodec^=mp4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best',
+      '-f', 'bestvideo[vcodec^=avc1][height<=720][protocol=https]+bestaudio[acodec^=mp4a][protocol=https]/bestvideo[vcodec^=avc1][height<=1080][protocol=https]+bestaudio[acodec^=mp4a][protocol=https]/bestvideo[vcodec^=avc1][height<=720]+bestaudio[acodec^=mp4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best',
       ...extraArgs
     ];
     if (activeCookiesFile) args.push('--cookies', activeCookiesFile);
@@ -95,6 +94,12 @@ function runYtDlpAttempt(videoId, extraArgs) {
             mode: 'split',
             videoUrl: req[0].url,
             audioUrl: req[1].url,
+            videoUa: req[0].http_headers?.['User-Agent'] || info.http_headers?.['User-Agent'] || '',
+            audioUa: req[1].http_headers?.['User-Agent'] || info.http_headers?.['User-Agent'] || '',
+            videoProtocol: req[0].protocol || '',
+            audioProtocol: req[1].protocol || '',
+            vcodec: req[0].vcodec || '',
+            acodec: req[1].acodec || '',
             videoIsH264: /avc1|h264/i.test(req[0].vcodec || ''),
             audioIsAac: /mp4a/i.test(req[1].acodec || ''),
             title: info.title || '',
@@ -106,8 +111,14 @@ function runYtDlpAttempt(videoId, extraArgs) {
           mode: 'muxed',
           videoUrl: info.url,
           audioUrl: null,
+          videoUa: info.http_headers?.['User-Agent'] || '',
+          audioUa: '',
+          videoProtocol: info.protocol || '',
+          audioProtocol: '',
+          vcodec: info.vcodec || '',
+          acodec: info.acodec || '',
           videoIsH264: /avc1|h264/i.test(info.vcodec || 'avc1'),
-          audioIsAac: true,
+          audioIsAac: /mp4a|aac/i.test(info.acodec || 'mp4a'),
           title: info.title || '',
           duration: Number(info.duration || 0) || 0,
           isLive: Boolean(info.is_live)
@@ -147,14 +158,27 @@ async function resolveYtDlp(videoId) {
   throw err;
 }
 
+function sanitizeDetail(str) {
+  return String(str || '')
+    .replace(/https?:\/\/[^\s'"]+/g, '<url>')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(-260);
+}
+
 function pipeStream(req, res, args, tag, { format = 'ts', duration = 0, fallbackArgs = null, fallbackTag = '' } = {}) {
   const contentType = format === 'mp4' ? 'video/mp4' : 'video/mp2t';
   const ff = spawn('ffmpeg', args, { stdio: ['ignore', 'pipe', 'pipe'] });
   let started = false;
   let ended = false;
+  let stderrBuf = '';
   const kill = () => { if (!ended) { ended = true; try { ff.kill('SIGKILL'); } catch {} } };
   req.on('close', kill);
   res.on('close', kill);
+
+  ff.stderr.on('data', chunk => {
+    if (stderrBuf.length < 4096) stderrBuf += chunk.toString('utf8');
+  });
 
   ff.stdout.on('data', chunk => {
     if (ended) return;
@@ -175,29 +199,74 @@ function pipeStream(req, res, args, tag, { format = 'ts', duration = 0, fallback
     }
   });
 
-  ff.on('close', () => {
+  ff.on('close', (code) => {
     ended = true;
     req.off('close', kill);
     res.off('close', kill);
     if (!started && !res.headersSent) {
+      console.error(`[relay] ffmpeg failed (${tag}, code=${code}): ${sanitizeDetail(stderrBuf)}`);
       if (fallbackArgs) {
-        return pipeStream(req, res, fallbackArgs, fallbackTag || (tag + '-h264'), { format, duration });
+        return pipeStream(req, res, fallbackArgs, fallbackTag || (tag + '-fb'), { format, duration });
       }
       res.writeHead(502, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': ALLOWED_ORIGIN });
-      res.end(JSON.stringify({ ok: false, error: 'ffmpeg_failed', message: 'Stream kon niet worden gestart.' }));
+      res.end(JSON.stringify({
+        ok: false,
+        error: 'ffmpeg_failed',
+        message: 'Stream kon niet worden gestart.',
+        detail: sanitizeDetail(stderrBuf)
+      }));
     } else if (!res.writableEnded) {
       res.end();
     }
   });
 }
 
-function appendOutputMux(args, format, copyVideo) {
+function appendOutputMux(args, format, copyVideo, isHls = false) {
   if (format === 'mp4') {
     args.push('-f', 'mp4', '-movflags', 'frag_keyframe+empty_moov+default_base_moof', '-frag_duration', '1000000', 'pipe:1');
   } else {
-    if (copyVideo) args.push('-bsf:v', 'h264_mp4toannexb');
+    if (copyVideo && !isHls) args.push('-bsf:v', 'h264_mp4toannexb');
     args.push('-f', 'mpegts', '-mpegts_flags', '+resend_headers+initial_discontinuity', 'pipe:1');
   }
+}
+
+function buildYouTubeFfmpegArgs(info, { start = 0, format = 'ts', doTranscode = false, omitBsf = false } = {}) {
+  const args = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-fflags', '+genpts+discardcorrupt'];
+  const vHls = /m3u8/i.test(info.videoProtocol || '') || /\.m3u8/i.test(info.videoUrl || '');
+  const aHls = /m3u8/i.test(info.audioProtocol || '') || /\.m3u8/i.test(info.audioUrl || '');
+
+  const pushInput = (url, ua, isHls) => {
+    if (start > 0 && !info.isLive) args.push('-ss', String(start));
+    if (ua) args.push('-user_agent', ua);
+    args.push('-tls_verify', '0');
+    if (!isHls) args.push('-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '3');
+    args.push('-i', url);
+  };
+
+  if (info.mode === 'split') {
+    pushInput(info.videoUrl, info.videoUa, vHls);
+    pushInput(info.audioUrl, info.audioUa, aHls);
+    args.push('-map', '0:V:0', '-map', '1:a:0', '-sn', '-dn', '-max_muxing_queue_size', '1024');
+  } else {
+    pushInput(info.videoUrl, info.videoUa, vHls);
+    args.push('-map', '0:V:0', '-map', '0:a:0?', '-sn', '-dn', '-max_muxing_queue_size', '1024');
+  }
+
+  if (doTranscode) {
+    args.push('-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-threads', '1', '-pix_fmt', 'yuv420p', '-vf', "scale='min(854,iw)':-2", '-crf', '24', '-g', '48');
+  } else {
+    args.push('-c:v', 'copy');
+  }
+
+  // Always encode AAC stereo 48kHz ADTS for uniform WebCodecs AudioDecoder compatibility (copy only when already clean AAC mp4a)
+  if (info.mode === 'split' && info.audioIsAac && !aHls) {
+    args.push('-c:a', 'copy');
+  } else {
+    args.push('-c:a', 'aac', '-ac', '2', '-ar', '48000', '-b:a', '128k');
+  }
+
+  appendOutputMux(args, format, !doTranscode && !omitBsf, vHls);
+  return args;
 }
 
 const server = http.createServer(async (req, res) => {
@@ -212,7 +281,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({
       ok: true,
-      engine: 'veyra-relay-hf',
+      engine: 'veyra-relay-render',
       formats: ['ts', 'mp4'],
       cookiesLoaded: Boolean(activeCookiesFile)
     }));
@@ -232,7 +301,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({
       ok: true,
-      engine: 'veyra-relay-hf',
+      engine: 'veyra-relay-render',
       formats: ['ts', 'mp4'],
       cookiesLoaded: Boolean(activeCookiesFile)
     }));
@@ -250,31 +319,31 @@ const server = http.createServer(async (req, res) => {
       const info = await resolveYtDlp(videoId);
       if (type === 'youtube-info') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, videoId, title: info.title, duration: info.duration, isLive: info.isLive, source: 'yt-dlp-hf' }));
+        res.end(JSON.stringify({
+          ok: true,
+          videoId,
+          title: info.title,
+          duration: info.duration,
+          isLive: info.isLive,
+          mode: info.mode,
+          vcodec: info.vcodec,
+          acodec: info.acodec,
+          protocol: info.videoProtocol,
+          source: 'yt-dlp-render'
+        }));
         return;
       }
       const needTranscode = transcode || !info.videoIsH264;
-      const args = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-fflags', '+genpts+discardcorrupt'];
-      if (info.mode === 'split') {
-        if (start > 0) args.push('-ss', String(start));
-        args.push('-reconnect', '1', '-reconnect_streamed', '1', '-i', info.videoUrl);
-        if (start > 0) args.push('-ss', String(start));
-        args.push('-reconnect', '1', '-reconnect_streamed', '1', '-i', info.audioUrl);
-        args.push('-map', '0:V:0', '-map', '1:a:0', '-sn', '-dn');
-      } else {
-        if (start > 0 && !info.isLive) args.push('-ss', String(start));
-        args.push('-reconnect', '1', '-reconnect_streamed', '1', '-i', info.videoUrl);
-        args.push('-map', '0:V:0', '-map', '0:a:0?', '-sn', '-dn');
-      }
-      if (needTranscode) {
-        args.push('-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-threads', '1', '-pix_fmt', 'yuv420p', '-vf', "scale='min(854,iw)':-2", '-crf', '24', '-g', '48');
-      } else {
-        args.push('-c:v', 'copy');
-      }
-      if (info.mode === 'split' && info.audioIsAac) args.push('-c:a', 'copy');
-      else args.push('-c:a', 'aac', '-ac', '2', '-ar', '48000', '-b:a', '128k');
-      appendOutputMux(args, format, !needTranscode);
-      pipeStream(req, res, args, `hf-youtube-${format}`, { format, duration: info.duration });
+      const primary = buildYouTubeFfmpegArgs(info, { start, format, doTranscode: needTranscode });
+      const fallback = needTranscode
+        ? null
+        : buildYouTubeFfmpegArgs(info, { start, format, doTranscode: true });
+      pipeStream(req, res, primary, `render-youtube-${format}-${needTranscode ? 'h264' : 'copy'}`, {
+        format,
+        duration: info.duration,
+        fallbackArgs: fallback,
+        fallbackTag: `render-youtube-${format}-h264`
+      });
     } catch (e) {
       res.writeHead(e.botBlocked ? 503 : 502, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({
@@ -301,7 +370,7 @@ const server = http.createServer(async (req, res) => {
         if (start > 0) a.push('-ss', String(start));
         a.push('-i', safeUrl, '-map', '0:V:0', '-map', '0:a:0?', '-sn', '-dn', '-max_muxing_queue_size', '1024');
         if (doTranscode) {
-          a.push('-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-pix_fmt', 'yuv420p', '-vf', "scale='min(1280,iw)':-2", '-crf', '23', '-g', '48');
+          a.push('-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-threads', '1', '-pix_fmt', 'yuv420p', '-vf', "scale='min(854,iw)':-2", '-crf', '24', '-g', '48');
         } else {
           a.push('-c:v', 'copy');
         }
@@ -311,10 +380,10 @@ const server = http.createServer(async (req, res) => {
       };
       const primary = buildVodArgs(transcode);
       const fallback = transcode ? null : buildVodArgs(true);
-      pipeStream(req, res, primary, `hf-vod-${format}-${transcode ? 'h264' : 'copy'}`, {
+      pipeStream(req, res, primary, `render-vod-${format}-${transcode ? 'h264' : 'copy'}`, {
         format,
         fallbackArgs: fallback,
-        fallbackTag: `hf-vod-${format}-h264`
+        fallbackTag: `render-vod-${format}-h264`
       });
     } catch (e) {
       res.writeHead(400, { 'Content-Type': 'application/json' });
