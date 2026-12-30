@@ -13,12 +13,12 @@ RUN mkdir -p /opt/bgutil \
       && npx tsc \
       && echo "BGUTIL_READY") || echo "BGUTIL_SKIPPED"
 
-RUN useradd -m -u 1000 user
 WORKDIR /app
-COPY --chown=user:user package.json server.js ./
+RUN chown node:node /app
+COPY --chown=node:node package.json server.js ./
 
-USER user
-ENV HOME=/home/user
+USER node
+ENV HOME=/home/node
 ENV PORT=10000
 EXPOSE 10000
 
