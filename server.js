@@ -923,38 +923,9 @@ async function resolveWorkingYouTube(videoId) {
     return null;
   };
 
-  // Tier 1: Pure Node.js Innertube via Cloudflare WARP (<0.5-2s!)
-  let found = await tryNodeList(proxyUrl);
+  // Tier 1: Pure Node.js Innertube via Cloudflare WARP (<0.5-1.5s!)
+  const found = await tryNodeList(proxyUrl);
   if (found) return found;
-
-  // If anonymous WARP IP got bot-gated (LOGIN_REQUIRED), auto-rotate to a fresh WARP tunnel once and retry IOS!
-  if (!activeCookiesFile && /login_required|not a bot|http_403/i.test(log.join(' '))) {
-    const newProxy = await rotateWarpProxy();
-    if (newProxy && newProxy !== proxyUrl) {
-      proxyUrl = newProxy;
-      const retryRes = await resolveNodeClient(videoId, NODE_INNERTUBE_CLIENTS[0], potData, proxyUrl);
-      if (retryRes.ok && retryRes.info?.videoUrl) {
-        const info = retryRes.info;
-        const probe = await testStreamUrl(info.videoUrl, info.videoHeaders, proxyUrl);
-        if (probe.ok) {
-          if (!info.videoSize && probe.totalSize) info.videoSize = probe.totalSize;
-          if (info.audioUrl) {
-            const ap = await testStreamUrl(info.audioUrl, info.audioHeaders, proxyUrl);
-            if (ap.ok) {
-              if (!info.audioSize && ap.totalSize) info.audioSize = ap.totalSize;
-              ytCache.set(videoId, { info, exp: Date.now() + 180000 });
-              return info;
-            }
-          } else {
-            ytCache.set(videoId, { info, exp: Date.now() + 180000 });
-            return info;
-          }
-        }
-      } else {
-        log.push(`IOS_ROT:${sanitizeDetail(retryRes.error || 'failed').slice(0, 70)}`);
-      }
-    }
-  }
 
   // Tier 2: Combined yt-dlp fallback via Cloudflare WARP
   // Skip pointless 25-42s yt-dlp spawn when anonymous (!activeCookiesFile) and Node already hit LOGIN_REQUIRED!
@@ -1132,7 +1103,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({
       ok: true,
-      engine: 'veyra-relay-render-v9.1',
+      engine: 'veyra-relay-render-v9.2',
       formats: ['ts', 'mp4'],
       warpUp,
       warpPort: activeWarpPort,
@@ -1157,7 +1128,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({
       ok: true,
-      engine: 'veyra-relay-render-v9.1',
+      engine: 'veyra-relay-render-v9.2',
       formats: ['ts', 'mp4'],
       warpUp,
       warpPort: activeWarpPort,
