@@ -1,8 +1,10 @@
 'use strict';
 
-// Veyra Media Relay Server (Render Free 512MB Docker / VPS).
-// Lean memory footprint (<180MB): tries fast non-EJS YouTube clients (android_vr, ios, tv_embedded)
-// before falling back to PO-token clients, and streams TeslaPlay MPEG-TS (video/mp2t) + fMP4.
+// Veyra Media Relay Server v6 (Render Free 512MB Docker / VPS).
+// Ultra-fast YouTube Canvas resolver:
+//   Tier 1: Pure Node.js Innertube (IOS, MWEB, ANDROID_VR, TVHTML5) + cached bgutil PO-Token (<1-2s, zero Python!)
+//   Tier 2: Single combined yt-dlp invocation with --js-runtimes node + bgutil PO-Token (1 Python startup, 45s cap)
+// Streams TeslaPlay MPEG-TS (video/mp2t) and fMP4 (video/mp4) with 60s rw_timeout resilience.
 
 const http = require('node:http');
 const fs = require('node:fs');
@@ -15,6 +17,7 @@ const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
 const YOUTUBE_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const VLC_UA = 'VLC/3.0.20 LibVLC/3.0.20';
 const COOKIES_PATH = '/tmp/yt-cookies.txt';
+const BGUTIL_URL = process.env.BGUTIL_URL || 'http://127.0.0.1:4416';
 
 function loadCookiesFile() {
   const raw = process.env.YT_COOKIES_TXT || process.env.COOKIES_TXT || '';
@@ -35,6 +38,8 @@ function loadCookiesFile() {
 
 const activeCookiesFile = loadCookiesFile();
 const ytCache = new Map(); // videoId -> { info, exp }
+let cachedPot = null; // { poToken, contentBinding, exp }
+let potInFlight = null;
 
 const privateBlocks = new BlockList();
 privateBlocks.addSubnet('0.0.0.0', 8, 'ipv4');
@@ -70,7 +75,7 @@ async function assertSafeUrl(raw) {
 
 function checkBgutil() {
   return new Promise(resolve => {
-    const req = http.get('http://127.0.0.1:4416/ping', { timeout: 1200 }, r => {
+    const req = http.get(`${BGUTIL_URL}/ping`, { timeout: 1200 }, r => {
       r.resume();
       resolve(r.statusCode >= 200 && r.statusCode < 500);
     });
@@ -79,12 +84,54 @@ function checkBgutil() {
   });
 }
 
+async function fetchBgutilPot(contentBinding = '') {
+  if (!contentBinding && cachedPot && cachedPot.exp > Date.now()) {
+    return cachedPot;
+  }
+  if (!contentBinding && potInFlight) return potInFlight;
+
+  const task = (async () => {
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 12000);
+      try {
+        const body = contentBinding ? { content_binding: contentBinding } : {};
+        const r = await fetch(`${BGUTIL_URL}/get_pot`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+          signal: ctrl.signal
+        });
+        if (!r.ok) return null;
+        const j = await r.json();
+        if (!j?.poToken) return null;
+        const entry = {
+          poToken: String(j.poToken),
+          contentBinding: String(j.contentBinding || contentBinding || ''),
+          exp: j.expiresAt ? Math.min(Date.parse(j.expiresAt) - 60000, Date.now() + 3 * 3600 * 1000) : (Date.now() + 2 * 3600 * 1000)
+        };
+        if (!contentBinding) cachedPot = entry;
+        return entry;
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      return null;
+    } finally {
+      if (!contentBinding) potInFlight = null;
+    }
+  })();
+
+  if (!contentBinding) potInFlight = task;
+  return task;
+}
+
 function sanitizeDetail(str) {
   return String(str || '')
     .replace(/https?:\/\/[^\s'"]+/g, '<url>')
     .replace(/\s+/g, ' ')
     .trim()
-    .slice(-280);
+    .slice(-360);
 }
 
 function appendOutputMux(args, format, copyVideo, isHls = false) {
@@ -96,59 +143,284 @@ function appendOutputMux(args, format, copyVideo, isHls = false) {
   }
 }
 
-// Fast low-memory clients first (no JS solver, no OOM on 512MB Render Free)
-const YT_STRATEGIES = [
+function appendPotToUrl(urlStr, poToken) {
+  if (!urlStr || !poToken) return urlStr;
+  try {
+    const u = new URL(urlStr);
+    if (!u.searchParams.has('pot')) u.searchParams.set('pot', poToken);
+    return u.toString();
+  } catch {
+    return urlStr;
+  }
+}
+
+function pickInnertubeStreams(streamingData, { clientName, ua, poToken = '', maxHeight = 720, title = '', duration = 0, isLive = false } = {}) {
+  if (!streamingData) return null;
+  const adaptive = Array.isArray(streamingData.adaptiveFormats) ? streamingData.adaptiveFormats : [];
+  const muxed = Array.isArray(streamingData.formats) ? streamingData.formats : [];
+  const headers = ua ? { 'User-Agent': ua } : {};
+
+  // 1) Prefer H.264 (avc1) + AAC (mp4a) split streams for zero-transcode Canvas copy!
+  const h264Videos = adaptive
+    .filter(f => f.url && /video\/mp4/i.test(f.mimeType || '') && /avc1/i.test(f.mimeType || ''))
+    .filter(f => (f.height || 0) <= maxHeight)
+    .sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bitrate || 0) - (a.bitrate || 0));
+
+  const aacAudios = adaptive
+    .filter(f => f.url && /audio\/mp4/i.test(f.mimeType || '') && /mp4a/i.test(f.mimeType || ''))
+    .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+
+  const anyAudios = adaptive
+    .filter(f => f.url && /^audio\//i.test(f.mimeType || ''))
+    .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+
+  if (h264Videos.length && (aacAudios.length || anyAudios.length)) {
+    const v = h264Videos[0];
+    const a = aacAudios[0] || anyAudios[0];
+    return {
+      client: `node:${clientName}`,
+      mode: 'split',
+      videoUrl: appendPotToUrl(v.url, poToken),
+      audioUrl: appendPotToUrl(a.url, poToken),
+      videoUa: ua,
+      audioUa: ua,
+      videoHeaders: headers,
+      audioHeaders: headers,
+      videoProtocol: 'https',
+      audioProtocol: 'https',
+      vcodec: (v.mimeType || '').match(/codecs="([^"]+)"/i)?.[1] || 'avc1',
+      acodec: (a.mimeType || '').match(/codecs="([^"]+)"/i)?.[1] || 'mp4a',
+      videoIsH264: true,
+      audioIsAac: /mp4a/i.test(a.mimeType || ''),
+      formatId: `${v.itag}+${a.itag}`,
+      title,
+      duration,
+      isLive
+    };
+  }
+
+  // 2) Muxed MP4 fallback
+  const bestMuxed = muxed
+    .filter(f => f.url && /video\/mp4/i.test(f.mimeType || ''))
+    .sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bitrate || 0) - (a.bitrate || 0))[0];
+
+  if (bestMuxed) {
+    return {
+      client: `node:${clientName}`,
+      mode: 'muxed',
+      videoUrl: appendPotToUrl(bestMuxed.url, poToken),
+      audioUrl: null,
+      videoUa: ua,
+      audioUa: '',
+      videoHeaders: headers,
+      audioHeaders: {},
+      videoProtocol: 'https',
+      audioProtocol: '',
+      vcodec: (bestMuxed.mimeType || '').match(/codecs="([^"]+)"/i)?.[1] || 'avc1',
+      acodec: 'mp4a',
+      videoIsH264: true,
+      audioIsAac: true,
+      formatId: String(bestMuxed.itag || '18'),
+      title,
+      duration,
+      isLive
+    };
+  }
+
+  // 3) HLS manifest fallback (e.g. iOS / live streams)
+  if (streamingData.hlsManifestUrl) {
+    return {
+      client: `node:${clientName}`,
+      mode: 'muxed',
+      videoUrl: streamingData.hlsManifestUrl,
+      audioUrl: null,
+      videoUa: ua,
+      audioUa: '',
+      videoHeaders: headers,
+      audioHeaders: {},
+      videoProtocol: 'm3u8_native',
+      audioProtocol: '',
+      vcodec: 'avc1',
+      acodec: 'mp4a',
+      videoIsH264: true,
+      audioIsAac: true,
+      formatId: 'hls',
+      title,
+      duration,
+      isLive
+    };
+  }
+
+  return null;
+}
+
+const NODE_INNERTUBE_CLIENTS = [
   {
-    client: 'android_vr',
+    name: 'IOS',
     usePot: false,
-    format: 'bestvideo[vcodec^=avc1][height<=720]+bestaudio[acodec^=mp4a]/best[vcodec^=avc1][acodec!=none][height<=720]/best[height<=720]/best'
+    xname: '5',
+    xver: '20.10.4',
+    ua: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+    client: {
+      clientName: 'IOS',
+      clientVersion: '20.10.4',
+      deviceMake: 'Apple',
+      deviceModel: 'iPhone16,2',
+      osName: 'iPhone',
+      osVersion: '18.3.2.22D82',
+      hl: 'en',
+      gl: 'US'
+    }
   },
   {
-    client: 'ios',
-    usePot: false,
-    format: 'best[protocol*=m3u8][height<=720]/bestvideo[vcodec^=avc1][height<=720]+bestaudio[acodec^=mp4a]/best[height<=720]/best'
-  },
-  {
-    client: 'android',
-    usePot: false,
-    format: 'bestvideo[vcodec^=avc1][height<=720]+bestaudio[acodec^=mp4a]/best[height<=720]/best'
-  },
-  {
-    client: 'tv_embedded',
+    name: 'IOS_POT',
     usePot: true,
-    format: 'bestvideo[vcodec^=avc1][height<=720]+bestaudio[acodec^=mp4a]/best[height<=720]/best'
+    xname: '5',
+    xver: '20.10.4',
+    ua: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+    client: {
+      clientName: 'IOS',
+      clientVersion: '20.10.4',
+      deviceMake: 'Apple',
+      deviceModel: 'iPhone16,2',
+      osName: 'iPhone',
+      osVersion: '18.3.2.22D82',
+      hl: 'en',
+      gl: 'US'
+    }
   },
   {
-    client: 'web_safari',
+    name: 'MWEB_POT',
     usePot: true,
-    format: 'best[protocol*=m3u8][height<=720]/best[height<=720]/best'
+    xname: '2',
+    xver: '2.20250312.01.00',
+    ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_3_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1',
+    client: {
+      clientName: 'MWEB',
+      clientVersion: '2.20250312.01.00',
+      hl: 'en',
+      gl: 'US'
+    }
+  },
+  {
+    name: 'ANDROID_VR_POT',
+    usePot: true,
+    xname: '28',
+    xver: '1.65.10',
+    ua: 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+    client: {
+      clientName: 'ANDROID_VR',
+      clientVersion: '1.65.10',
+      deviceMake: 'Oculus',
+      deviceModel: 'Quest 3',
+      osName: 'Android',
+      osVersion: '12L',
+      androidSdkVersion: 32,
+      hl: 'en',
+      gl: 'US'
+    }
+  },
+  {
+    name: 'TVHTML5_POT',
+    usePot: true,
+    xname: '7',
+    xver: '7.20250312.16.00',
+    ua: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
+    client: {
+      clientName: 'TVHTML5',
+      clientVersion: '7.20250312.16.00',
+      hl: 'en',
+      gl: 'US'
+    }
   }
 ];
 
-function resolveClient(videoId, strat) {
+async function resolveNodeClient(videoId, spec, potData = null) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 7000);
+  try {
+    const visitorData = potData?.contentBinding || '';
+    const poToken = spec.usePot ? (potData?.poToken || '') : '';
+    const clientObj = { ...spec.client, ...(visitorData ? { visitorData } : {}) };
+    const body = {
+      videoId,
+      context: { client: clientObj },
+      contentCheckOk: true,
+      racyCheckOk: true,
+      ...(poToken ? { serviceIntegrityDimensions: { poToken } } : {})
+    };
+    const headers = {
+      'Content-Type': 'application/json',
+      'User-Agent': spec.ua,
+      'X-YouTube-Client-Name': spec.xname,
+      'X-YouTube-Client-Version': spec.xver,
+      'Origin': 'https://www.youtube.com',
+      ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {})
+    };
+    const r = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(body),
+      signal: ctrl.signal
+    });
+    if (!r.ok) return { ok: false, error: `innertube_http_${r.status}` };
+    const j = await r.json();
+    const status = j?.playabilityStatus?.status || 'UNKNOWN';
+    const reason = j?.playabilityStatus?.reason || '';
+    if (status !== 'OK' && !j?.streamingData) {
+      return { ok: false, status, error: `${status}: ${reason}`.trim() };
+    }
+    const info = pickInnertubeStreams(j.streamingData, {
+      clientName: spec.name,
+      ua: spec.ua,
+      poToken,
+      maxHeight: 720,
+      title: j?.videoDetails?.title || '',
+      duration: Number(j?.videoDetails?.lengthSeconds || 0) || 0,
+      isLive: Boolean(j?.videoDetails?.isLiveContent)
+    });
+    if (!info) return { ok: false, status, error: 'no_direct_formats' };
+    return { ok: true, status, info };
+  } catch (e) {
+    return { ok: false, error: sanitizeDetail(e.message) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Single combined yt-dlp fallback: 1 Python startup instead of 5 sequential ones!
+const YTDLP_STRATEGIES = [
+  {
+    name: 'ytdlp:multi_pot',
+    clients: 'mweb,web_safari,ios,android_vr',
+    usePot: true,
+    timeoutMs: 42000,
+    format: 'bestvideo[vcodec^=avc1][height<=720]+bestaudio[acodec^=mp4a]/best[protocol*=m3u8][height<=720]/best[vcodec^=avc1][acodec!=none][height<=720]/best[height<=720]/best'
+  }
+];
+
+function resolveYtdlp(videoId, strat) {
   return new Promise((resolve, reject) => {
     const args = [
       '--no-playlist',
-      '--no-warnings',
       '--no-cache-dir',
-      '--extractor-args', `youtube:player_client=${strat.client}`
+      '--js-runtimes', 'node',
+      '--extractor-args', `youtube:player_client=${strat.clients}`
     ];
     if (strat.usePot) {
-      args.push('--extractor-args', 'youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416');
-    } else {
-      args.push('--extractor-args', 'youtube:player_skip=webpage,configs');
+      args.push('--extractor-args', `youtubepot-bgutilhttp:base_url=${BGUTIL_URL}`);
     }
     if (activeCookiesFile) args.push('--cookies', activeCookiesFile);
     args.push('-j', '-f', strat.format, `https://www.youtube.com/watch?v=${videoId}`);
 
-    execFile('yt-dlp', args, { timeout: 20000, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+    execFile('yt-dlp', args, { timeout: strat.timeoutMs || 42000, maxBuffer: 6 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) return reject(new Error(sanitizeDetail(stderr || err.message)));
       try {
         const info = JSON.parse(stdout);
         const req = info.requested_formats || [];
         if (req.length >= 2) {
           return resolve({
-            client: strat.client,
+            client: strat.name,
             mode: 'split',
             videoUrl: req[0].url,
             audioUrl: req[1].url,
@@ -169,7 +441,7 @@ function resolveClient(videoId, strat) {
           });
         }
         return resolve({
-          client: strat.client,
+          client: strat.name,
           mode: 'muxed',
           videoUrl: info.url,
           audioUrl: null,
@@ -217,19 +489,47 @@ async function resolveWorkingYouTube(videoId) {
   if (cached && cached.exp > Date.now()) return cached.info;
 
   const log = [];
-  for (const strat of YT_STRATEGIES) {
+  const potData = await fetchBgutilPot();
+
+  // Tier 1: Pure Node.js Innertube (<1-2s!)
+  for (const spec of NODE_INNERTUBE_CLIENTS) {
+    const res = await resolveNodeClient(videoId, spec, potData);
+    if (!res.ok || !res.info?.videoUrl) {
+      log.push(`${spec.name}:${sanitizeDetail(res.error || 'no_url').slice(0, 80)}`);
+      continue;
+    }
+    const info = res.info;
+    const probe = await testStreamUrl(info.videoUrl, info.videoHeaders);
+    if (!probe.ok) {
+      log.push(`${spec.name}(${info.formatId}):http_${probe.status}`);
+      continue;
+    }
+    if (info.audioUrl) {
+      const ap = await testStreamUrl(info.audioUrl, info.audioHeaders);
+      if (!ap.ok) {
+        log.push(`${spec.name}(audio):http_${ap.status}`);
+        continue;
+      }
+    }
+    ytCache.set(videoId, { info, exp: Date.now() + 180000 });
+    if (ytCache.size > 100) ytCache.delete(ytCache.keys().next().value);
+    return info;
+  }
+
+  // Tier 2: Combined yt-dlp fallback (only if Node Innertube failed)
+  for (const strat of YTDLP_STRATEGIES) {
     try {
-      const info = await resolveClient(videoId, strat);
-      if (!info?.videoUrl) { log.push(`${strat.client}:no_url`); continue; }
+      const info = await resolveYtdlp(videoId, strat);
+      if (!info?.videoUrl) { log.push(`${strat.name}:no_url`); continue; }
       const probe = await testStreamUrl(info.videoUrl, info.videoHeaders);
       if (!probe.ok) {
-        log.push(`${strat.client}(${info.formatId}):http_${probe.status}`);
+        log.push(`${strat.name}(${info.formatId}):http_${probe.status}`);
         continue;
       }
       if (info.audioUrl) {
         const ap = await testStreamUrl(info.audioUrl, info.audioHeaders);
         if (!ap.ok) {
-          log.push(`${strat.client}(audio):http_${ap.status}`);
+          log.push(`${strat.name}(audio):http_${ap.status}`);
           continue;
         }
       }
@@ -237,11 +537,11 @@ async function resolveWorkingYouTube(videoId) {
       if (ytCache.size > 100) ytCache.delete(ytCache.keys().next().value);
       return info;
     } catch (e) {
-      log.push(`${strat.client}:${sanitizeDetail(e.message).slice(0, 90)}`);
+      log.push(`${strat.name}:${sanitizeDetail(e.message).slice(0, 120)}`);
     }
   }
 
-  const msg = log.join(' | ').slice(0, 420);
+  const msg = log.join(' | ').slice(0, 480);
   const err = new Error(msg || 'all_clients_failed');
   err.botBlocked = /sign in to confirm|not a bot|login_required|http_403/i.test(msg);
   throw err;
@@ -266,7 +566,7 @@ function buildYouTubeFfmpegArgs(info, { start = 0, format = 'ts', doTranscode = 
     if (ua) args.push('-user_agent', ua);
     const hdrStr = formatFfmpegHeaders(hdrObj);
     if (hdrStr) args.push('-headers', hdrStr);
-    args.push('-tls_verify', '0');
+    args.push('-rw_timeout', '60000000', '-tls_verify', '0');
     if (!isHls) args.push('-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '3');
     args.push('-i', url);
   };
@@ -305,6 +605,16 @@ function pipeStream(req, res, args, tag, { format = 'ts', duration = 0, fallback
   const kill = () => { if (!ended) { ended = true; try { ff.kill('SIGKILL'); } catch {} } };
   req.on('close', kill);
   res.on('close', kill);
+
+  ff.on('error', err => {
+    ended = true;
+    req.off('close', kill);
+    res.off('close', kill);
+    if (!started && !res.headersSent) {
+      res.writeHead(502, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': ALLOWED_ORIGIN });
+      res.end(JSON.stringify({ ok: false, error: 'ffmpeg_spawn_error', detail: sanitizeDetail(err.message) }));
+    }
+  });
 
   ff.stderr.on('data', chunk => {
     if (stderrBuf.length < 4096) stderrBuf += chunk.toString('utf8');
@@ -365,9 +675,10 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({
       ok: true,
-      engine: 'veyra-relay-render-v5',
+      engine: 'veyra-relay-render-v6',
       formats: ['ts', 'mp4'],
       bgutilUp,
+      poTokenReady: Boolean(cachedPot && cachedPot.exp > Date.now()),
       cookiesLoaded: Boolean(activeCookiesFile)
     }));
     return;
@@ -387,42 +698,74 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({
       ok: true,
-      engine: 'veyra-relay-render-v5',
+      engine: 'veyra-relay-render-v6',
       formats: ['ts', 'mp4'],
       bgutilUp,
+      poTokenReady: Boolean(cachedPot && cachedPot.exp > Date.now()),
       cookiesLoaded: Boolean(activeCookiesFile)
     }));
     return;
   }
 
   if (type === 'yt-probe') {
-    const videoId = (u.searchParams.get('videoId') || 'dQw4w9WgXcQ').trim();
-    const onlyClient = (u.searchParams.get('client') || '').trim();
-    const list = onlyClient ? YT_STRATEGIES.filter(s => s.client === onlyClient) : YT_STRATEGIES.slice(0, 3);
+    const videoId = (u.searchParams.get('videoId') || 'jNQXAC9IVRw').trim();
+    const runYtdlp = u.searchParams.get('ytdlp') === '1';
+    const tPot = Date.now();
+    const potData = await fetchBgutilPot();
+    const potMs = Date.now() - tPot;
+
     const results = [];
-    for (const strat of list) {
+    for (const spec of NODE_INNERTUBE_CLIENTS) {
       const t0 = Date.now();
-      try {
-        const info = await resolveClient(videoId, strat);
-        const vp = info.videoUrl ? await testStreamUrl(info.videoUrl, info.videoHeaders) : { ok: false, status: -1 };
-        const ap = info.audioUrl ? await testStreamUrl(info.audioUrl, info.audioHeaders) : null;
+      const r = await resolveNodeClient(videoId, spec, potData);
+      if (r.ok && r.info?.videoUrl) {
+        const vp = await testStreamUrl(r.info.videoUrl, r.info.videoHeaders);
+        const ap = r.info.audioUrl ? await testStreamUrl(r.info.audioUrl, r.info.audioHeaders) : null;
         results.push({
-          client: strat.client,
+          client: `node:${spec.name}`,
           ms: Date.now() - t0,
           ok: vp.ok && (!ap || ap.ok),
-          mode: info.mode,
-          formatId: info.formatId,
-          protocol: info.videoProtocol,
-          vcodec: info.vcodec,
+          mode: r.info.mode,
+          formatId: r.info.formatId,
+          vcodec: r.info.vcodec,
           videoHttp: vp.status,
           audioHttp: ap ? ap.status : null
         });
-      } catch (e) {
-        results.push({ client: strat.client, ms: Date.now() - t0, ok: false, error: sanitizeDetail(e.message) });
+      } else {
+        results.push({ client: `node:${spec.name}`, ms: Date.now() - t0, ok: false, status: r.status || '', error: r.error || 'failed' });
       }
     }
+
+    if (runYtdlp) {
+      for (const strat of YTDLP_STRATEGIES) {
+        const t0 = Date.now();
+        try {
+          const info = await resolveYtdlp(videoId, strat);
+          const vp = info.videoUrl ? await testStreamUrl(info.videoUrl, info.videoHeaders) : { ok: false, status: -1 };
+          const ap = info.audioUrl ? await testStreamUrl(info.audioUrl, info.audioHeaders) : null;
+          results.push({
+            client: strat.name,
+            ms: Date.now() - t0,
+            ok: vp.ok && (!ap || ap.ok),
+            mode: info.mode,
+            formatId: info.formatId,
+            vcodec: info.vcodec,
+            videoHttp: vp.status,
+            audioHttp: ap ? ap.status : null
+          });
+        } catch (e) {
+          results.push({ client: strat.name, ms: Date.now() - t0, ok: false, error: sanitizeDetail(e.message) });
+        }
+      }
+    }
+
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify({ ok: results.some(r => r.ok), videoId, results }));
+    res.end(JSON.stringify({
+      ok: results.some(r => r.ok),
+      videoId,
+      pot: { ok: Boolean(potData?.poToken), ms: potMs, hasBinding: Boolean(potData?.contentBinding) },
+      results
+    }));
     return;
   }
 
@@ -449,7 +792,7 @@ const server = http.createServer(async (req, res) => {
           title: info.title,
           duration: info.duration,
           isLive: info.isLive,
-          source: 'yt-dlp-render-v5'
+          source: 'veyra-relay-render-v6'
         }));
         return;
       }
@@ -482,8 +825,8 @@ const server = http.createServer(async (req, res) => {
         const a = [
           '-hide_banner', '-loglevel', 'error', '-nostdin',
           '-fflags', '+genpts+discardcorrupt', '-err_detect', 'ignore_err',
-          '-probesize', '1200000', '-analyzeduration', '1200000',
-          '-tls_verify', '0', '-user_agent', VLC_UA,
+          '-probesize', '524288', '-analyzeduration', '600000',
+          '-rw_timeout', '60000000', '-tls_verify', '0', '-user_agent', VLC_UA,
           '-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '3'
         ];
         if (start > 0) a.push('-ss', String(start));
@@ -515,4 +858,12 @@ const server = http.createServer(async (req, res) => {
   res.end(JSON.stringify({ ok: false, error: 'invalid_type' }));
 });
 
-server.listen(PORT, '0.0.0.0', () => console.log(`Veyra Relay Server listening on 0.0.0.0:${PORT}`));
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`Veyra Relay Server v6 listening on 0.0.0.0:${PORT}`);
+  // Pre-warm bgutil PO-token shortly after boot so first YouTube play is instant
+  setTimeout(() => {
+    fetchBgutilPot().then(p => {
+      console.log(`[bgutil] warm-up poToken: ${p ? 'READY' : 'unavailable'}`);
+    }).catch(() => {});
+  }, 4000);
+});
