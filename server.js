@@ -25,7 +25,10 @@ const COOKIES_PATH = '/tmp/yt-cookies.txt';
 const BGUTIL_URL = process.env.BGUTIL_URL || 'http://127.0.0.1:4416';
 const WARP_PROXY_HOST = '127.0.0.1';
 const WARP_PROXY_PORT = Number(process.env.WARP_PROXY_PORT || 8118);
-const WARP_PROXY_URL = process.env.YT_PROXY_URL || `http://${WARP_PROXY_HOST}:${WARP_PROXY_PORT}`;
+let activeWarpPort = WARP_PROXY_PORT;
+let rotatedUsqueProc = null;
+let lastWarpRotateAt = 0;
+let warpRotateInFlight = null;
 const CHUNK_SIZE = 1024 * 1024; // 1 MB bounded Range chunks for YouTube GVS 206 compliance
 
 function loadCookiesFile() {
@@ -36,16 +39,46 @@ function loadCookiesFile() {
     : b64.trim()
       ? Buffer.from(b64.trim(), 'base64').toString('utf8')
       : '';
-  if (!content.trim()) return null;
+  if (!content.trim()) return { file: null, header: '', sapisid: '' };
+  let file = null;
   try {
     fs.writeFileSync(COOKIES_PATH, content, { mode: 0o600 });
-    return COOKIES_PATH;
-  } catch {
-    return null;
+    file = COOKIES_PATH;
+  } catch {}
+  const pairs = [];
+  let sapisid = '';
+  for (const line of content.split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t || t.startsWith('#')) continue;
+    const cols = t.split('\t');
+    if (cols.length >= 7) {
+      const domain = cols[0].toLowerCase();
+      if (!domain.includes('youtube.com') && !domain.includes('google.com')) continue;
+      const name = cols[5].trim();
+      const val = cols[6].trim();
+      if (name && val) {
+        pairs.push(`${name}=${val}`);
+        if (name === 'SAPISID' || name === '__Secure-3PAPISID') sapisid = val;
+      }
+    }
   }
+  return { file, header: pairs.join('; '), sapisid };
 }
 
-const activeCookiesFile = loadCookiesFile();
+const cookieAuth = loadCookiesFile();
+const activeCookiesFile = cookieAuth.file;
+
+function buildCookieHeaders() {
+  if (!cookieAuth.header) return {};
+  const out = { Cookie: cookieAuth.header };
+  if (cookieAuth.sapisid) {
+    const ts = Math.floor(Date.now() / 1000);
+    const hash = crypto.createHash('sha1').update(`${ts} ${cookieAuth.sapisid} https://www.youtube.com`).digest('hex');
+    out.Authorization = `SAPISIDHASH ${ts}_${hash}`;
+    out['X-Origin'] = 'https://www.youtube.com';
+  }
+  return out;
+}
 const ytCache = new Map(); // videoId -> { info, exp }
 const chunkRegistry = new Map(); // token -> { url, ua, headers, proxyUrl, size, exp }
 let cachedPot = null;
@@ -373,8 +406,60 @@ async function handleLocalChunkRequest(req, res, token) {
 }
 
 async function getActiveYtProxy() {
-  const up = await checkTcpOpen(WARP_PROXY_HOST, WARP_PROXY_PORT, 600);
-  return up ? WARP_PROXY_URL : '';
+  if (process.env.YT_PROXY_URL) return process.env.YT_PROXY_URL;
+  if (await checkTcpOpen(WARP_PROXY_HOST, activeWarpPort, 600)) {
+    return `http://${WARP_PROXY_HOST}:${activeWarpPort}`;
+  }
+  if (activeWarpPort !== WARP_PROXY_PORT && await checkTcpOpen(WARP_PROXY_HOST, WARP_PROXY_PORT, 600)) {
+    activeWarpPort = WARP_PROXY_PORT;
+    return `http://${WARP_PROXY_HOST}:${WARP_PROXY_PORT}`;
+  }
+  return '';
+}
+
+// Re-register a fresh Cloudflare WARP session on a clean local port when YouTube flags the current WARP IP
+async function rotateWarpProxy() {
+  if (process.env.YT_PROXY_URL) return '';
+  if (warpRotateInFlight) return warpRotateInFlight;
+  if (Date.now() - lastWarpRotateAt < 45000) return getActiveYtProxy();
+
+  warpRotateInFlight = (async () => {
+    lastWarpRotateAt = Date.now();
+    try {
+      if (rotatedUsqueProc) {
+        try { rotatedUsqueProc.kill('SIGKILL'); } catch {}
+        rotatedUsqueProc = null;
+      }
+      const nextPort = activeWarpPort === 8119 ? 8120 : 8119;
+      const cfgPath = `/tmp/usque-rot-${nextPort}.json`;
+      try { fs.unlinkSync(cfgPath); } catch {}
+      await new Promise((resolve, reject) => {
+        execFile('usque', ['register', '--accept-tos', '-c', cfgPath], { timeout: 12000 }, (err) => {
+          if (err) reject(err);
+          else resolve();
+        });
+      });
+      const proc = spawn('usque', ['http-proxy', '-c', cfgPath, '-b', '127.0.0.1', '-p', String(nextPort), '--http2'], {
+        stdio: 'ignore'
+      });
+      rotatedUsqueProc = proc;
+      proc.on('exit', () => { if (rotatedUsqueProc === proc) rotatedUsqueProc = null; });
+      for (let i = 0; i < 15; i++) {
+        await new Promise(r => setTimeout(r, 300));
+        if (await checkTcpOpen(WARP_PROXY_HOST, nextPort, 400)) {
+          activeWarpPort = nextPort;
+          console.log(`[warp] rotated to fresh WARP session on 127.0.0.1:${nextPort}`);
+          return `http://${WARP_PROXY_HOST}:${nextPort}`;
+        }
+      }
+    } catch (e) {
+      console.error('[warp] rotation failed:', sanitizeDetail(e.message));
+    } finally {
+      warpRotateInFlight = null;
+    }
+    return getActiveYtProxy();
+  })();
+  return warpRotateInFlight;
 }
 
 async function fetchBgutilPot(contentBinding = '') {
@@ -639,7 +724,8 @@ async function resolveNodeClient(videoId, spec, potData = null, proxyUrl = '') {
       'X-YouTube-Client-Name': spec.xname,
       'X-YouTube-Client-Version': spec.xver,
       'Origin': 'https://www.youtube.com',
-      ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {})
+      ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {}),
+      ...buildCookieHeaders()
     };
     const r = await proxyFetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
       method: 'POST',
@@ -675,7 +761,7 @@ async function resolveNodeClient(videoId, spec, potData = null, proxyUrl = '') {
 const YTDLP_STRATEGIES = [
   {
     name: 'ytdlp:multi_pot',
-    clients: 'ios,mweb,web_safari,android_vr',
+    clients: 'tv,web_safari,mweb,ios,android_vr',
     usePot: true,
     timeoutMs: 42000,
     format: 'bestvideo[vcodec^=avc1][height<=720]+bestaudio[acodec^=mp4a]/best[protocol*=m3u8][height<=720]/best[vcodec^=avc1][acodec!=none][height<=720]/best[height<=720]/best'
@@ -773,39 +859,74 @@ async function resolveWorkingYouTube(videoId) {
   if (cached && cached.exp > Date.now()) return cached.info;
 
   const log = [];
-  const proxyUrl = await getActiveYtProxy();
+  let proxyUrl = await getActiveYtProxy();
   let potData = (cachedPot && cachedPot.exp > Date.now()) ? cachedPot : null;
   let potFetched = Boolean(potData);
 
-  // Tier 1: Pure Node.js Innertube via Cloudflare WARP (<0.5-2s! Lazy bgutil PO-token only if IOS fails!)
-  for (const spec of NODE_INNERTUBE_CLIENTS) {
-    if (spec.usePot && !potFetched) {
-      potFetched = true;
-      potData = await fetchBgutilPot();
-    }
-    const res = await resolveNodeClient(videoId, spec, potData, proxyUrl);
-    if (!res.ok || !res.info?.videoUrl) {
-      log.push(`${spec.name}:${sanitizeDetail(res.error || 'no_url').slice(0, 80)}`);
-      continue;
-    }
-    const info = res.info;
-    const probe = await testStreamUrl(info.videoUrl, info.videoHeaders, proxyUrl);
-    if (!probe.ok) {
-      log.push(`${spec.name}(${info.formatId}):http_${probe.status}`);
-      continue;
-    }
-    if (!info.videoSize && probe.totalSize) info.videoSize = probe.totalSize;
-    if (info.audioUrl) {
-      const ap = await testStreamUrl(info.audioUrl, info.audioHeaders, proxyUrl);
-      if (!ap.ok) {
-        log.push(`${spec.name}(audio):http_${ap.status}`);
+  const tryNodeList = async (pUrl) => {
+    for (const spec of NODE_INNERTUBE_CLIENTS) {
+      if (spec.usePot && !potFetched) {
+        potFetched = true;
+        potData = await fetchBgutilPot();
+      }
+      const res = await resolveNodeClient(videoId, spec, potData, pUrl);
+      if (!res.ok || !res.info?.videoUrl) {
+        log.push(`${spec.name}:${sanitizeDetail(res.error || 'no_url').slice(0, 80)}`);
         continue;
       }
-      if (!info.audioSize && ap.totalSize) info.audioSize = ap.totalSize;
+      const info = res.info;
+      const probe = await testStreamUrl(info.videoUrl, info.videoHeaders, pUrl);
+      if (!probe.ok) {
+        log.push(`${spec.name}(${info.formatId}):http_${probe.status}`);
+        continue;
+      }
+      if (!info.videoSize && probe.totalSize) info.videoSize = probe.totalSize;
+      if (info.audioUrl) {
+        const ap = await testStreamUrl(info.audioUrl, info.audioHeaders, pUrl);
+        if (!ap.ok) {
+          log.push(`${spec.name}(audio):http_${ap.status}`);
+          continue;
+        }
+        if (!info.audioSize && ap.totalSize) info.audioSize = ap.totalSize;
+      }
+      ytCache.set(videoId, { info, exp: Date.now() + 180000 });
+      if (ytCache.size > 100) ytCache.delete(ytCache.keys().next().value);
+      return info;
     }
-    ytCache.set(videoId, { info, exp: Date.now() + 180000 });
-    if (ytCache.size > 100) ytCache.delete(ytCache.keys().next().value);
-    return info;
+    return null;
+  };
+
+  // Tier 1: Pure Node.js Innertube via Cloudflare WARP (<0.5-2s!)
+  let found = await tryNodeList(proxyUrl);
+  if (found) return found;
+
+  // If anonymous WARP IP got bot-gated (LOGIN_REQUIRED), auto-rotate to a fresh WARP tunnel once and retry IOS!
+  if (!activeCookiesFile && /login_required|not a bot|http_403/i.test(log.join(' '))) {
+    const newProxy = await rotateWarpProxy();
+    if (newProxy && newProxy !== proxyUrl) {
+      proxyUrl = newProxy;
+      const retryRes = await resolveNodeClient(videoId, NODE_INNERTUBE_CLIENTS[0], potData, proxyUrl);
+      if (retryRes.ok && retryRes.info?.videoUrl) {
+        const info = retryRes.info;
+        const probe = await testStreamUrl(info.videoUrl, info.videoHeaders, proxyUrl);
+        if (probe.ok) {
+          if (!info.videoSize && probe.totalSize) info.videoSize = probe.totalSize;
+          if (info.audioUrl) {
+            const ap = await testStreamUrl(info.audioUrl, info.audioHeaders, proxyUrl);
+            if (ap.ok) {
+              if (!info.audioSize && ap.totalSize) info.audioSize = ap.totalSize;
+              ytCache.set(videoId, { info, exp: Date.now() + 180000 });
+              return info;
+            }
+          } else {
+            ytCache.set(videoId, { info, exp: Date.now() + 180000 });
+            return info;
+          }
+        }
+      } else {
+        log.push(`IOS_ROT:${sanitizeDetail(retryRes.error || 'failed').slice(0, 70)}`);
+      }
+    }
   }
 
   // Tier 2: Combined yt-dlp fallback via Cloudflare WARP
@@ -980,9 +1101,10 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({
       ok: true,
-      engine: 'veyra-relay-render-v8',
+      engine: 'veyra-relay-render-v9',
       formats: ['ts', 'mp4'],
       warpUp,
+      warpPort: activeWarpPort,
       bgutilUp,
       poTokenReady: Boolean(cachedPot && cachedPot.exp > Date.now()),
       cookiesLoaded: Boolean(activeCookiesFile)
@@ -1004,9 +1126,10 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({
       ok: true,
-      engine: 'veyra-relay-render-v8',
+      engine: 'veyra-relay-render-v9',
       formats: ['ts', 'mp4'],
       warpUp,
+      warpPort: activeWarpPort,
       bgutilUp,
       poTokenReady: Boolean(cachedPot && cachedPot.exp > Date.now()),
       cookiesLoaded: Boolean(activeCookiesFile)
