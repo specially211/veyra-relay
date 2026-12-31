@@ -1,17 +1,18 @@
 'use strict';
 
-// Veyra Media Relay Server v7 (Render Free 512MB Docker / VPS).
-// Routes YouTube resolution & googlevideo.com streaming through local userspace Cloudflare WARP
-// (usque HTTP/2 proxy on 127.0.0.1:8118) + cached bgutil PO-Token (127.0.0.1:4416) so Render's
-// shared datacenter IP is NEVER blocked by YouTube!
-//   Tier 1: Pure Node.js Innertube (IOS, IOS_POT, MWEB_POT, ANDROID_VR_POT, TVHTML5_POT) via WARP (<1s!)
-//   Tier 2: Single combined yt-dlp invocation via WARP + bgutil + --js-runtimes node
+// Veyra Media Relay Server v8 (Render Free 512MB Docker / VPS).
+// 100% YouTube Canvas compatibility over free Cloudflare WARP (usque HTTP/2 on 127.0.0.1:8118):
+//   - Tier 1: Pure Node.js Innertube IOS via WARP (<500ms, lazy bgutil PO-token only if IOS fails!)
+//   - Local /_chunk/<token> bounded-Range (1MB) HTTP proxy for FFmpeg: bypasses YouTube GVS
+//     403 Forbidden on open-ended GETs and gives instant -ss MP4 seeking on ALL YouTube videos!
+//   - Tier 2: Combined yt-dlp fallback via WARP + bgutil + --js-runtimes node.
 
 const http = require('node:http');
 const https = require('node:https');
 const net = require('node:net');
 const tls = require('node:tls');
 const fs = require('node:fs');
+const crypto = require('node:crypto');
 const { spawn, execFile } = require('node:child_process');
 const { promises: dns } = require('node:dns');
 const { isIP, BlockList } = net;
@@ -25,6 +26,7 @@ const BGUTIL_URL = process.env.BGUTIL_URL || 'http://127.0.0.1:4416';
 const WARP_PROXY_HOST = '127.0.0.1';
 const WARP_PROXY_PORT = Number(process.env.WARP_PROXY_PORT || 8118);
 const WARP_PROXY_URL = process.env.YT_PROXY_URL || `http://${WARP_PROXY_HOST}:${WARP_PROXY_PORT}`;
+const CHUNK_SIZE = 1024 * 1024; // 1 MB bounded Range chunks for YouTube GVS 206 compliance
 
 function loadCookiesFile() {
   const raw = process.env.YT_COOKIES_TXT || process.env.COOKIES_TXT || '';
@@ -45,8 +47,21 @@ function loadCookiesFile() {
 
 const activeCookiesFile = loadCookiesFile();
 const ytCache = new Map(); // videoId -> { info, exp }
-let cachedPot = null; // { poToken, contentBinding, exp }
+const chunkRegistry = new Map(); // token -> { url, ua, headers, proxyUrl, size, exp }
+let cachedPot = null;
 let potInFlight = null;
+
+function registerChunkSource({ url, ua = '', headers = {}, proxyUrl = '', size = 0 }) {
+  const now = Date.now();
+  if (chunkRegistry.size > 200) {
+    for (const [k, v] of chunkRegistry) {
+      if (v.exp < now) chunkRegistry.delete(k);
+    }
+  }
+  const token = crypto.randomBytes(12).toString('hex');
+  chunkRegistry.set(token, { url, ua, headers, proxyUrl, size: Number(size) || 0, exp: now + 30 * 60 * 1000 });
+  return `http://127.0.0.1:${PORT}/_chunk/${token}`;
+}
 
 const privateBlocks = new BlockList();
 privateBlocks.addSubnet('0.0.0.0', 8, 'ipv4');
@@ -107,17 +122,26 @@ function checkBgutil() {
   });
 }
 
-// Pure Node.js HTTP CONNECT proxy fetch (zero dependencies, works with usque WARP proxy on 127.0.0.1:8118)
-function proxyRequestOnce(targetUrl, { method = 'GET', headers = {}, body = null, timeoutMs = 9000, readBody = true } = {}, proxyUrl = '') {
+// Pure Node.js HTTP CONNECT proxy fetch (binary-safe, returns Buffer + headers)
+function proxyRequestOnce(targetUrl, { method = 'GET', headers = {}, body = null, timeoutMs = 12000, readBody = true } = {}, proxyUrl = '') {
   if (!proxyUrl) {
     return (async () => {
       const ctrl = new AbortController();
       const timer = setTimeout(() => ctrl.abort(), timeoutMs);
       try {
         const r = await fetch(targetUrl, { method, headers, body, redirect: 'manual', signal: ctrl.signal });
-        const text = readBody ? await r.text() : '';
+        const buf = readBody ? Buffer.from(await r.arrayBuffer()) : Buffer.alloc(0);
         if (!readBody) { try { await r.body?.cancel(); } catch {} }
-        return { status: r.status, ok: r.status >= 200 && r.status < 300, location: r.headers.get('location') || '', text };
+        return {
+          status: r.status,
+          ok: r.status >= 200 && r.status < 300,
+          location: r.headers.get('location') || '',
+          contentRange: r.headers.get('content-range') || '',
+          contentLength: Number(r.headers.get('content-length') || 0) || 0,
+          contentType: r.headers.get('content-type') || '',
+          buf,
+          text: readBody ? buf.toString('utf8') : ''
+        };
       } finally {
         clearTimeout(timer);
       }
@@ -153,6 +177,28 @@ function proxyRequestOnce(targetUrl, { method = 'GET', headers = {}, body = null
     };
     const timer = setTimeout(() => finish(new Error('proxy_timeout')), timeoutMs);
 
+    const handleRes = res => {
+      const meta = {
+        status: res.statusCode || 0,
+        ok: (res.statusCode || 0) >= 200 && (res.statusCode || 0) < 300,
+        location: String(res.headers.location || ''),
+        contentRange: String(res.headers['content-range'] || ''),
+        contentLength: Number(res.headers['content-length'] || 0) || 0,
+        contentType: String(res.headers['content-type'] || '')
+      };
+      if (!readBody) {
+        res.destroy();
+        return finish(null, { ...meta, buf: Buffer.alloc(0), text: '' });
+      }
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        finish(null, { ...meta, buf, text: buf.toString('utf8') });
+      });
+      res.on('error', e => finish(e));
+    };
+
     if (!isHttps) {
       innerReq = http.request({
         host: pUrl.hostname,
@@ -160,16 +206,7 @@ function proxyRequestOnce(targetUrl, { method = 'GET', headers = {}, body = null
         method,
         path: tUrl.href,
         headers: reqHeaders
-      }, res => {
-        if (!readBody) {
-          res.resume();
-          return finish(null, { status: res.statusCode || 0, ok: res.statusCode >= 200 && res.statusCode < 300, location: res.headers.location || '', text: '' });
-        }
-        const chunks = [];
-        res.on('data', c => chunks.push(c));
-        res.on('end', () => finish(null, { status: res.statusCode || 0, ok: res.statusCode >= 200 && res.statusCode < 300, location: res.headers.location || '', text: Buffer.concat(chunks).toString('utf8') }));
-        res.on('error', e => finish(e));
-      });
+      }, handleRes);
       innerReq.on('error', e => finish(e));
       if (bodyBuf) innerReq.write(bodyBuf);
       innerReq.end();
@@ -196,16 +233,7 @@ function proxyRequestOnce(targetUrl, { method = 'GET', headers = {}, body = null
         path: tUrl.pathname + tUrl.search,
         method,
         headers: reqHeaders
-      }, res => {
-        if (!readBody) {
-          res.destroy();
-          return finish(null, { status: res.statusCode || 0, ok: res.statusCode >= 200 && res.statusCode < 300, location: res.headers.location || '', text: '' });
-        }
-        const chunks = [];
-        res.on('data', c => chunks.push(c));
-        res.on('end', () => finish(null, { status: res.statusCode || 0, ok: res.statusCode >= 200 && res.statusCode < 300, location: res.headers.location || '', text: Buffer.concat(chunks).toString('utf8') }));
-        res.on('error', e => finish(e));
-      });
+      }, handleRes);
       innerReq.on('error', e => finish(e));
       if (bodyBuf) innerReq.write(bodyBuf);
       innerReq.end();
@@ -229,6 +257,119 @@ async function proxyFetch(targetUrl, opts = {}, proxyUrl = '', maxRedirects = 4)
     return r;
   }
   throw new Error('too_many_redirects');
+}
+
+function parseTotalSizeFromContentRange(cr) {
+  const m = String(cr || '').match(/\/(\d+)$/);
+  return m ? Number(m[1]) || 0 : 0;
+}
+
+// Local-only bounded-Range proxy endpoint for FFmpeg (/_chunk/<token>):
+// Translates FFmpeg's open-ended GET / Range requests into 1MB bounded Range: bytes=X-Y requests
+// through Cloudflare WARP so YouTube GVS returns 206 Partial Content on 100% of videos!
+async function handleLocalChunkRequest(req, res, token) {
+  const remote = String(req.socket?.remoteAddress || '');
+  if (!/^(127\.0\.0\.1|::1|::ffff:127\.0\.0\.1)$/.test(remote)) {
+    res.writeHead(403); res.end('Forbidden'); return;
+  }
+  const src = chunkRegistry.get(token);
+  if (!src || src.exp < Date.now()) {
+    res.writeHead(404); res.end('Not found'); return;
+  }
+
+  let closed = false;
+  req.on('close', () => { closed = true; });
+  res.on('close', () => { closed = true; });
+
+  const baseHeaders = { ...src.headers };
+  if (src.ua && !baseHeaders['User-Agent']) baseHeaders['User-Agent'] = src.ua;
+
+  // Ensure we know exact total size so FFmpeg seeking & Content-Length are 100% accurate
+  if (!src.size) {
+    try {
+      const p = await proxyFetch(src.url, {
+        method: 'GET',
+        headers: { ...baseHeaders, Range: 'bytes=0-1023' },
+        timeoutMs: 8000,
+        readBody: false
+      }, src.proxyUrl);
+      const total = parseTotalSizeFromContentRange(p.contentRange);
+      if (total > 0) src.size = total;
+    } catch {}
+  }
+
+  const totalSize = src.size;
+  const rangeHdr = String(req.headers.range || '');
+  let start = 0;
+  let end = totalSize > 0 ? totalSize - 1 : -1;
+  let isPartial = false;
+
+  if (rangeHdr) {
+    const m = rangeHdr.match(/^bytes=(\d*)-(\d*)$/i);
+    if (m) {
+      isPartial = true;
+      if (m[1] !== '') start = Number(m[1]) || 0;
+      if (m[2] !== '') end = Number(m[2]);
+      else if (totalSize > 0) end = totalSize - 1;
+    }
+  }
+
+  if (totalSize > 0) {
+    if (start >= totalSize) {
+      res.writeHead(416, { 'Content-Range': `bytes */${totalSize}` });
+      res.end();
+      return;
+    }
+    if (end < 0 || end >= totalSize) end = totalSize - 1;
+  }
+
+  const outHeaders = {
+    'Content-Type': 'application/octet-stream',
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'no-store'
+  };
+  if (totalSize > 0) {
+    const len = end - start + 1;
+    outHeaders['Content-Length'] = String(len);
+    if (isPartial) {
+      outHeaders['Content-Range'] = `bytes ${start}-${end}/${totalSize}`;
+    }
+  }
+
+  res.writeHead(isPartial && totalSize > 0 ? 206 : 200, outHeaders);
+  if (req.method === 'HEAD') { res.end(); return; }
+
+  let pos = start;
+  while (!closed && (end < 0 || pos <= end)) {
+    const chunkEnd = end >= 0 ? Math.min(pos + CHUNK_SIZE - 1, end) : (pos + CHUNK_SIZE - 1);
+    let resp = null;
+    for (let attempt = 0; attempt < 2 && !closed; attempt++) {
+      try {
+        const r = await proxyFetch(src.url, {
+          method: 'GET',
+          headers: { ...baseHeaders, Range: `bytes=${pos}-${chunkEnd}` },
+          timeoutMs: 14000,
+          readBody: true
+        }, src.proxyUrl);
+        if (r.ok && r.buf.length > 0) { resp = r; break; }
+        if (r.status === 416) { resp = { ok: false, eof: true }; break; }
+      } catch {}
+    }
+    if (closed) break;
+    if (!resp || resp.eof || !resp.ok || !resp.buf?.length) break;
+
+    if (!res.write(resp.buf)) {
+      await new Promise(resolve => {
+        const onDone = () => { res.off('drain', onDone); res.off('close', onDone); resolve(); };
+        res.once('drain', onDone);
+        res.once('close', onDone);
+      });
+    }
+    pos += resp.buf.length;
+    if (resp.buf.length < (chunkEnd - (pos - resp.buf.length) + 1)) break;
+  }
+
+  if (!res.writableEnded) res.end();
 }
 
 async function getActiveYtProxy() {
@@ -334,6 +475,8 @@ function pickInnertubeStreams(streamingData, { clientName, ua, poToken = '', pro
       proxyUrl,
       videoUrl: appendPotToUrl(v.url, poToken),
       audioUrl: appendPotToUrl(a.url, poToken),
+      videoSize: Number(v.contentLength || 0) || 0,
+      audioSize: Number(a.contentLength || 0) || 0,
       videoUa: ua,
       audioUa: ua,
       videoHeaders: headers,
@@ -362,6 +505,8 @@ function pickInnertubeStreams(streamingData, { clientName, ua, poToken = '', pro
       proxyUrl,
       videoUrl: appendPotToUrl(bestMuxed.url, poToken),
       audioUrl: null,
+      videoSize: Number(bestMuxed.contentLength || 0) || 0,
+      audioSize: 0,
       videoUa: ua,
       audioUa: '',
       videoHeaders: headers,
@@ -386,6 +531,8 @@ function pickInnertubeStreams(streamingData, { clientName, ua, poToken = '', pro
       proxyUrl,
       videoUrl: streamingData.hlsManifestUrl,
       audioUrl: null,
+      videoSize: 0,
+      audioSize: 0,
       videoUa: ua,
       audioUa: '',
       videoHeaders: headers,
@@ -562,6 +709,8 @@ function resolveYtdlp(videoId, strat, proxyUrl = '') {
             proxyUrl,
             videoUrl: req[0].url,
             audioUrl: req[1].url,
+            videoSize: Number(req[0].filesize || req[0].filesize_approx || 0) || 0,
+            audioSize: Number(req[1].filesize || req[1].filesize_approx || 0) || 0,
             videoUa: req[0].http_headers?.['User-Agent'] || info.http_headers?.['User-Agent'] || '',
             audioUa: req[1].http_headers?.['User-Agent'] || info.http_headers?.['User-Agent'] || '',
             videoHeaders: req[0].http_headers || info.http_headers || {},
@@ -584,6 +733,8 @@ function resolveYtdlp(videoId, strat, proxyUrl = '') {
           proxyUrl,
           videoUrl: info.url,
           audioUrl: null,
+          videoSize: Number(info.filesize || info.filesize_approx || 0) || 0,
+          audioSize: 0,
           videoUa: info.http_headers?.['User-Agent'] || '',
           audioUa: '',
           videoHeaders: info.http_headers || {},
@@ -611,9 +762,9 @@ async function testStreamUrl(url, headers = {}, proxyUrl = '') {
     const reqHeaders = { ...headers };
     if (!/\.m3u8/i.test(url)) reqHeaders.Range = 'bytes=0-1023';
     const r = await proxyFetch(url, { method: 'GET', headers: reqHeaders, timeoutMs: 7000, readBody: false }, proxyUrl);
-    return { ok: r.ok, status: r.status };
+    return { ok: r.ok, status: r.status, totalSize: parseTotalSizeFromContentRange(r.contentRange) };
   } catch (e) {
-    return { ok: false, status: 0, err: e.message };
+    return { ok: false, status: 0, totalSize: 0, err: e.message };
   }
 }
 
@@ -626,7 +777,7 @@ async function resolveWorkingYouTube(videoId) {
   let potData = (cachedPot && cachedPot.exp > Date.now()) ? cachedPot : null;
   let potFetched = Boolean(potData);
 
-  // Tier 1: Pure Node.js Innertube via Cloudflare WARP (<0.5-2s! Only fetch bgutil PO-token lazily if IOS fails!)
+  // Tier 1: Pure Node.js Innertube via Cloudflare WARP (<0.5-2s! Lazy bgutil PO-token only if IOS fails!)
   for (const spec of NODE_INNERTUBE_CLIENTS) {
     if (spec.usePot && !potFetched) {
       potFetched = true;
@@ -643,12 +794,14 @@ async function resolveWorkingYouTube(videoId) {
       log.push(`${spec.name}(${info.formatId}):http_${probe.status}`);
       continue;
     }
+    if (!info.videoSize && probe.totalSize) info.videoSize = probe.totalSize;
     if (info.audioUrl) {
       const ap = await testStreamUrl(info.audioUrl, info.audioHeaders, proxyUrl);
       if (!ap.ok) {
         log.push(`${spec.name}(audio):http_${ap.status}`);
         continue;
       }
+      if (!info.audioSize && ap.totalSize) info.audioSize = ap.totalSize;
     }
     ytCache.set(videoId, { info, exp: Date.now() + 180000 });
     if (ytCache.size > 100) ytCache.delete(ytCache.keys().next().value);
@@ -665,12 +818,14 @@ async function resolveWorkingYouTube(videoId) {
         log.push(`${strat.name}(${info.formatId}):http_${probe.status}`);
         continue;
       }
+      if (!info.videoSize && probe.totalSize) info.videoSize = probe.totalSize;
       if (info.audioUrl) {
         const ap = await testStreamUrl(info.audioUrl, info.audioHeaders, proxyUrl);
         if (!ap.ok) {
           log.push(`${strat.name}(audio):http_${ap.status}`);
           continue;
         }
+        if (!info.audioSize && ap.totalSize) info.audioSize = ap.totalSize;
       }
       ytCache.set(videoId, { info, exp: Date.now() + 180000 });
       if (ytCache.size > 100) ytCache.delete(ytCache.keys().next().value);
@@ -700,23 +855,27 @@ function buildYouTubeFfmpegArgs(info, { start = 0, format = 'ts', doTranscode = 
   const vHls = /m3u8/i.test(info.videoProtocol || '') || /\.m3u8/i.test(info.videoUrl || '');
   const aHls = /m3u8/i.test(info.audioProtocol || '') || /\.m3u8/i.test(info.audioUrl || '');
 
-  const pushInput = (url, ua, hdrObj, isHls) => {
+  const pushInput = (url, ua, hdrObj, isHls, size = 0) => {
     if (start > 0 && !info.isLive) args.push('-ss', String(start));
-    if (info.proxyUrl) args.push('-http_proxy', info.proxyUrl);
-    if (ua) args.push('-user_agent', ua);
-    const hdrStr = formatFfmpegHeaders(hdrObj);
-    if (hdrStr) args.push('-headers', hdrStr);
-    args.push('-rw_timeout', '60000000', '-tls_verify', '0');
-    if (!isHls) args.push('-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '3');
-    args.push('-i', url);
+    if (isHls) {
+      if (info.proxyUrl) args.push('-http_proxy', info.proxyUrl);
+      if (ua) args.push('-user_agent', ua);
+      const hdrStr = formatFfmpegHeaders(hdrObj);
+      if (hdrStr) args.push('-headers', hdrStr);
+      args.push('-rw_timeout', '60000000', '-tls_verify', '0', '-i', url);
+    } else {
+      // Route through local bounded-Range (1MB) chunk proxy -> 206 Partial Content on 100% of YouTube videos!
+      const localUrl = registerChunkSource({ url, ua, headers: hdrObj, proxyUrl: info.proxyUrl, size });
+      args.push('-rw_timeout', '60000000', '-i', localUrl);
+    }
   };
 
   if (info.mode === 'split') {
-    pushInput(info.videoUrl, info.videoUa, info.videoHeaders, vHls);
-    pushInput(info.audioUrl, info.audioUa, info.audioHeaders, aHls);
+    pushInput(info.videoUrl, info.videoUa, info.videoHeaders, vHls, info.videoSize);
+    pushInput(info.audioUrl, info.audioUa, info.audioHeaders, aHls, info.audioSize);
     args.push('-map', '0:V:0', '-map', '1:a:0', '-sn', '-dn', '-max_muxing_queue_size', '1024');
   } else {
-    pushInput(info.videoUrl, info.videoUa, info.videoHeaders, vHls);
+    pushInput(info.videoUrl, info.videoUa, info.videoHeaders, vHls, info.videoSize);
     args.push('-map', '0:V:0', '-map', '0:a:0?', '-sn', '-dn', '-max_muxing_queue_size', '1024');
   }
 
@@ -803,19 +962,25 @@ function pipeStream(req, res, args, tag, { format = 'ts', duration = 0, fallback
 }
 
 const server = http.createServer(async (req, res) => {
+  const u = new URL(req.url, `http://localhost:${PORT}`);
+
+  // Local-only bounded-Range proxy endpoint for FFmpeg (127.0.0.1 only)
+  if (u.pathname.startsWith('/_chunk/')) {
+    return handleLocalChunkRequest(req, res, u.pathname.slice('/_chunk/'.length));
+  }
+
   res.setHeader('Access-Control-Allow-Origin', ALLOWED_ORIGIN);
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, HEAD, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
   res.setHeader('Access-Control-Expose-Headers', 'X-Veyra-Relay, X-Veyra-Duration');
   if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
 
-  const u = new URL(req.url, `http://localhost:${PORT}`);
   if (u.pathname === '/' || u.pathname === '/health') {
     const [bgutilUp, warpUp] = await Promise.all([checkBgutil(), checkTcpOpen(WARP_PROXY_HOST, WARP_PROXY_PORT, 600)]);
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({
       ok: true,
-      engine: 'veyra-relay-render-v7',
+      engine: 'veyra-relay-render-v8',
       formats: ['ts', 'mp4'],
       warpUp,
       bgutilUp,
@@ -839,7 +1004,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({
       ok: true,
-      engine: 'veyra-relay-render-v7',
+      engine: 'veyra-relay-render-v8',
       formats: ['ts', 'mp4'],
       warpUp,
       bgutilUp,
@@ -853,15 +1018,8 @@ const server = http.createServer(async (req, res) => {
     const videoId = (u.searchParams.get('videoId') || 'jNQXAC9IVRw').trim();
     const runYtdlp = u.searchParams.get('ytdlp') === '1';
     const proxyUrl = await getActiveYtProxy();
-    let warpTrace = '';
-    if (proxyUrl) {
-      try {
-        const tr = await proxyFetch('https://cloudflare.com/cdn-cgi/trace', { timeoutMs: 5000, readBody: true }, proxyUrl);
-        warpTrace = (tr.text.match(/(?:warp|ip|loc)=.*/g) || []).join(' ');
-      } catch (e) { warpTrace = 'err:' + e.message; }
-    }
     const tPot = Date.now();
-    const potData = await fetchBgutilPot();
+    const potData = u.searchParams.get('pot') === '1' ? await fetchBgutilPot() : cachedPot;
     const potMs = Date.now() - tPot;
 
     const results = [];
@@ -914,7 +1072,6 @@ const server = http.createServer(async (req, res) => {
       ok: results.some(r => r.ok),
       videoId,
       warpUp: Boolean(proxyUrl),
-      warpTrace,
       pot: { ok: Boolean(potData?.poToken), ms: potMs, hasBinding: Boolean(potData?.contentBinding) },
       results
     }));
@@ -945,7 +1102,7 @@ const server = http.createServer(async (req, res) => {
           title: info.title,
           duration: info.duration,
           isLive: info.isLive,
-          source: 'veyra-relay-render-v7'
+          source: 'veyra-relay-render-v8'
         }));
         return;
       }
@@ -1012,7 +1169,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`Veyra Relay Server v7 (WARP + bgutil) listening on 0.0.0.0:${PORT}`);
+  console.log(`Veyra Relay Server v8 (WARP + bounded-Range chunker + bgutil) listening on 0.0.0.0:${PORT}`);
   setTimeout(() => {
     fetchBgutilPot().then(p => {
       console.log(`[bgutil] warm-up poToken: ${p ? 'READY' : 'unavailable'}`);
