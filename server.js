@@ -622,10 +622,16 @@ async function resolveWorkingYouTube(videoId) {
   if (cached && cached.exp > Date.now()) return cached.info;
 
   const log = [];
-  const [proxyUrl, potData] = await Promise.all([getActiveYtProxy(), fetchBgutilPot()]);
+  const proxyUrl = await getActiveYtProxy();
+  let potData = (cachedPot && cachedPot.exp > Date.now()) ? cachedPot : null;
+  let potFetched = Boolean(potData);
 
-  // Tier 1: Pure Node.js Innertube via Cloudflare WARP (<1-2s!)
+  // Tier 1: Pure Node.js Innertube via Cloudflare WARP (<0.5-2s! Only fetch bgutil PO-token lazily if IOS fails!)
   for (const spec of NODE_INNERTUBE_CLIENTS) {
+    if (spec.usePot && !potFetched) {
+      potFetched = true;
+      potData = await fetchBgutilPot();
+    }
     const res = await resolveNodeClient(videoId, spec, potData, proxyUrl);
     if (!res.ok || !res.info?.videoUrl) {
       log.push(`${spec.name}:${sanitizeDetail(res.error || 'no_url').slice(0, 80)}`);
