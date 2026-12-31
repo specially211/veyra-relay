@@ -25,10 +25,56 @@ const COOKIES_PATH = '/tmp/yt-cookies.txt';
 const BGUTIL_URL = process.env.BGUTIL_URL || 'http://127.0.0.1:4416';
 const WARP_PROXY_HOST = '127.0.0.1';
 const WARP_PROXY_PORT = Number(process.env.WARP_PROXY_PORT || 8118);
-let activeWarpPort = WARP_PROXY_PORT;
+const WARP_V6_PORT = 8121;
+let activeWarpPort = WARP_V6_PORT;
 let rotatedUsqueProc = null;
+let warpV6Proc = null;
 let lastWarpRotateAt = 0;
 let warpRotateInFlight = null;
+
+function startWarpV6(port = WARP_V6_PORT, forceRegister = false) {
+  return new Promise(resolve => {
+    const cfgPath = `/tmp/usque-v6-${port}.json`;
+    const launch = () => {
+      try {
+        const proc = spawn('usque', [
+          'http-proxy', '-c', cfgPath,
+          '-b', '127.0.0.1', '-p', String(port),
+          '--http2', '--no-tunnel-ipv4',
+          '-d', '2606:4700:4700::1111', '-d', '2620:fe::fe'
+        ], { stdio: 'ignore' });
+        if (port === WARP_V6_PORT) warpV6Proc = proc;
+        else rotatedUsqueProc = proc;
+        proc.on('exit', () => {
+          if (warpV6Proc === proc) warpV6Proc = null;
+          if (rotatedUsqueProc === proc) rotatedUsqueProc = null;
+        });
+        let tries = 0;
+        const waitOpen = async () => {
+          while (tries++ < 20) {
+            await new Promise(r => setTimeout(r, 250));
+            if (await checkTcpOpen(WARP_PROXY_HOST, port, 350)) {
+              activeWarpPort = port;
+              console.log(`[warp-v6] IPv6-only WARP HTTP/2 proxy listening on 127.0.0.1:${port}`);
+              return resolve(true);
+            }
+          }
+          resolve(false);
+        };
+        waitOpen();
+      } catch { resolve(false); }
+    };
+    if (!forceRegister && fs.existsSync(cfgPath)) return launch();
+    try { fs.unlinkSync(cfgPath); } catch {}
+    execFile('usque', ['register', '--accept-tos', '-c', cfgPath], { timeout: 12000 }, (err) => {
+      if (err) {
+        console.error('[warp-v6] register failed:', sanitizeDetail(err.message));
+        return resolve(false);
+      }
+      launch();
+    });
+  });
+}
 const CHUNK_SIZE = 1024 * 1024; // 1 MB bounded Range chunks for YouTube GVS 206 compliance
 
 function loadCookiesFile() {
@@ -431,27 +477,8 @@ async function rotateWarpProxy() {
         rotatedUsqueProc = null;
       }
       const nextPort = activeWarpPort === 8119 ? 8120 : 8119;
-      const cfgPath = `/tmp/usque-rot-${nextPort}.json`;
-      try { fs.unlinkSync(cfgPath); } catch {}
-      await new Promise((resolve, reject) => {
-        execFile('usque', ['register', '--accept-tos', '-c', cfgPath], { timeout: 12000 }, (err) => {
-          if (err) reject(err);
-          else resolve();
-        });
-      });
-      const proc = spawn('usque', ['http-proxy', '-c', cfgPath, '-b', '127.0.0.1', '-p', String(nextPort), '--http2'], {
-        stdio: 'ignore'
-      });
-      rotatedUsqueProc = proc;
-      proc.on('exit', () => { if (rotatedUsqueProc === proc) rotatedUsqueProc = null; });
-      for (let i = 0; i < 15; i++) {
-        await new Promise(r => setTimeout(r, 300));
-        if (await checkTcpOpen(WARP_PROXY_HOST, nextPort, 400)) {
-          activeWarpPort = nextPort;
-          console.log(`[warp] rotated to fresh WARP session on 127.0.0.1:${nextPort}`);
-          return `http://${WARP_PROXY_HOST}:${nextPort}`;
-        }
-      }
+      const ok = await startWarpV6(nextPort, true);
+      if (ok) return `http://${WARP_PROXY_HOST}:${nextPort}`;
     } catch (e) {
       console.error('[warp] rotation failed:', sanitizeDetail(e.message));
     } finally {
@@ -1101,10 +1128,11 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({
       ok: true,
-      engine: 'veyra-relay-render-v9',
+      engine: 'veyra-relay-render-v10',
       formats: ['ts', 'mp4'],
       warpUp,
       warpPort: activeWarpPort,
+      warpV6Up: await checkTcpOpen(WARP_PROXY_HOST, WARP_V6_PORT, 350),
       bgutilUp,
       poTokenReady: Boolean(cachedPot && cachedPot.exp > Date.now()),
       cookiesLoaded: Boolean(activeCookiesFile)
@@ -1126,10 +1154,11 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({
       ok: true,
-      engine: 'veyra-relay-render-v9',
+      engine: 'veyra-relay-render-v10',
       formats: ['ts', 'mp4'],
       warpUp,
       warpPort: activeWarpPort,
+      warpV6Up: await checkTcpOpen(WARP_PROXY_HOST, WARP_V6_PORT, 350),
       bgutilUp,
       poTokenReady: Boolean(cachedPot && cachedPot.exp > Date.now()),
       cookiesLoaded: Boolean(activeCookiesFile)
@@ -1141,6 +1170,13 @@ const server = http.createServer(async (req, res) => {
     const videoId = (u.searchParams.get('videoId') || 'jNQXAC9IVRw').trim();
     const runYtdlp = u.searchParams.get('ytdlp') === '1';
     const proxyUrl = await getActiveYtProxy();
+    let warpTrace = '';
+    if (proxyUrl) {
+      try {
+        const tr = await proxyFetch('https://cloudflare.com/cdn-cgi/trace', { timeoutMs: 4000, readBody: true }, proxyUrl);
+        warpTrace = (tr.text.match(/(?:warp|ip|loc)=.*/g) || []).join(' ');
+      } catch (e) { warpTrace = 'err:' + e.message; }
+    }
     const tPot = Date.now();
     const potData = u.searchParams.get('pot') === '1' ? await fetchBgutilPot() : cachedPot;
     const potMs = Date.now() - tPot;
@@ -1195,6 +1231,8 @@ const server = http.createServer(async (req, res) => {
       ok: results.some(r => r.ok),
       videoId,
       warpUp: Boolean(proxyUrl),
+      warpPort: activeWarpPort,
+      warpTrace,
       pot: { ok: Boolean(potData?.poToken), ms: potMs, hasBinding: Boolean(potData?.contentBinding) },
       results
     }));
@@ -1292,7 +1330,8 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`Veyra Relay Server v8 (WARP + bounded-Range chunker + bgutil) listening on 0.0.0.0:${PORT}`);
+  console.log(`Veyra Relay Server v10 (WARP IPv6 + bounded-Range chunker + bgutil) listening on 0.0.0.0:${PORT}`);
+  startWarpV6(WARP_V6_PORT, false).catch(() => {});
   setTimeout(() => {
     fetchBgutilPot().then(p => {
       console.log(`[bgutil] warm-up poToken: ${p ? 'READY' : 'unavailable'}`);
