@@ -26,7 +26,7 @@ const BGUTIL_URL = process.env.BGUTIL_URL || 'http://127.0.0.1:4416';
 const WARP_PROXY_HOST = '127.0.0.1';
 const WARP_PROXY_PORT = Number(process.env.WARP_PROXY_PORT || 8118);
 const WARP_V6_PORT = 8121;
-let activeWarpPort = WARP_V6_PORT;
+let activeWarpPort = WARP_PROXY_PORT;
 let rotatedUsqueProc = null;
 let warpV6Proc = null;
 let lastWarpRotateAt = 0;
@@ -957,29 +957,33 @@ async function resolveWorkingYouTube(videoId) {
   }
 
   // Tier 2: Combined yt-dlp fallback via Cloudflare WARP
-  for (const strat of YTDLP_STRATEGIES) {
-    try {
-      const info = await resolveYtdlp(videoId, strat, proxyUrl);
-      if (!info?.videoUrl) { log.push(`${strat.name}:no_url`); continue; }
-      const probe = await testStreamUrl(info.videoUrl, info.videoHeaders, proxyUrl);
-      if (!probe.ok) {
-        log.push(`${strat.name}(${info.formatId}):http_${probe.status}`);
-        continue;
-      }
-      if (!info.videoSize && probe.totalSize) info.videoSize = probe.totalSize;
-      if (info.audioUrl) {
-        const ap = await testStreamUrl(info.audioUrl, info.audioHeaders, proxyUrl);
-        if (!ap.ok) {
-          log.push(`${strat.name}(audio):http_${ap.status}`);
+  // Skip pointless 25-42s yt-dlp spawn when anonymous (!activeCookiesFile) and Node already hit LOGIN_REQUIRED!
+  const alreadyBotBlockedAnon = !activeCookiesFile && /login_required|not a bot/i.test(log.join(' '));
+  if (!alreadyBotBlockedAnon) {
+    for (const strat of YTDLP_STRATEGIES) {
+      try {
+        const info = await resolveYtdlp(videoId, strat, proxyUrl);
+        if (!info?.videoUrl) { log.push(`${strat.name}:no_url`); continue; }
+        const probe = await testStreamUrl(info.videoUrl, info.videoHeaders, proxyUrl);
+        if (!probe.ok) {
+          log.push(`${strat.name}(${info.formatId}):http_${probe.status}`);
           continue;
         }
-        if (!info.audioSize && ap.totalSize) info.audioSize = ap.totalSize;
+        if (!info.videoSize && probe.totalSize) info.videoSize = probe.totalSize;
+        if (info.audioUrl) {
+          const ap = await testStreamUrl(info.audioUrl, info.audioHeaders, proxyUrl);
+          if (!ap.ok) {
+            log.push(`${strat.name}(audio):http_${ap.status}`);
+            continue;
+          }
+          if (!info.audioSize && ap.totalSize) info.audioSize = ap.totalSize;
+        }
+        ytCache.set(videoId, { info, exp: Date.now() + 180000 });
+        if (ytCache.size > 100) ytCache.delete(ytCache.keys().next().value);
+        return info;
+      } catch (e) {
+        log.push(`${strat.name}:${sanitizeDetail(e.message).slice(0, 120)}`);
       }
-      ytCache.set(videoId, { info, exp: Date.now() + 180000 });
-      if (ytCache.size > 100) ytCache.delete(ytCache.keys().next().value);
-      return info;
-    } catch (e) {
-      log.push(`${strat.name}:${sanitizeDetail(e.message).slice(0, 120)}`);
     }
   }
 
@@ -1128,11 +1132,10 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({
       ok: true,
-      engine: 'veyra-relay-render-v10',
+      engine: 'veyra-relay-render-v9.1',
       formats: ['ts', 'mp4'],
       warpUp,
       warpPort: activeWarpPort,
-      warpV6Up: await checkTcpOpen(WARP_PROXY_HOST, WARP_V6_PORT, 350),
       bgutilUp,
       poTokenReady: Boolean(cachedPot && cachedPot.exp > Date.now()),
       cookiesLoaded: Boolean(activeCookiesFile)
@@ -1154,11 +1157,10 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({
       ok: true,
-      engine: 'veyra-relay-render-v10',
+      engine: 'veyra-relay-render-v9.1',
       formats: ['ts', 'mp4'],
       warpUp,
       warpPort: activeWarpPort,
-      warpV6Up: await checkTcpOpen(WARP_PROXY_HOST, WARP_V6_PORT, 350),
       bgutilUp,
       poTokenReady: Boolean(cachedPot && cachedPot.exp > Date.now()),
       cookiesLoaded: Boolean(activeCookiesFile)
@@ -1330,8 +1332,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`Veyra Relay Server v10 (WARP IPv6 + bounded-Range chunker + bgutil) listening on 0.0.0.0:${PORT}`);
-  startWarpV6(WARP_V6_PORT, false).catch(() => {});
+  console.log(`Veyra Relay Server v9.1 (fast-fail botcheck + WARP + bounded-Range chunker + bgutil) listening on 0.0.0.0:${PORT}`);
   setTimeout(() => {
     fetchBgutilPot().then(p => {
       console.log(`[bgutil] warm-up poToken: ${p ? 'READY' : 'unavailable'}`);
