@@ -1,16 +1,20 @@
 'use strict';
 
-// Veyra Media Relay Server v6 (Render Free 512MB Docker / VPS).
-// Ultra-fast YouTube Canvas resolver:
-//   Tier 1: Pure Node.js Innertube (IOS, MWEB, ANDROID_VR, TVHTML5) + cached bgutil PO-Token (<1-2s, zero Python!)
-//   Tier 2: Single combined yt-dlp invocation with --js-runtimes node + bgutil PO-Token (1 Python startup, 45s cap)
-// Streams TeslaPlay MPEG-TS (video/mp2t) and fMP4 (video/mp4) with 60s rw_timeout resilience.
+// Veyra Media Relay Server v7 (Render Free 512MB Docker / VPS).
+// Routes YouTube resolution & googlevideo.com streaming through local userspace Cloudflare WARP
+// (usque HTTP/2 proxy on 127.0.0.1:8118) + cached bgutil PO-Token (127.0.0.1:4416) so Render's
+// shared datacenter IP is NEVER blocked by YouTube!
+//   Tier 1: Pure Node.js Innertube (IOS, IOS_POT, MWEB_POT, ANDROID_VR_POT, TVHTML5_POT) via WARP (<1s!)
+//   Tier 2: Single combined yt-dlp invocation via WARP + bgutil + --js-runtimes node
 
 const http = require('node:http');
+const https = require('node:https');
+const net = require('node:net');
+const tls = require('node:tls');
 const fs = require('node:fs');
 const { spawn, execFile } = require('node:child_process');
 const { promises: dns } = require('node:dns');
-const { isIP, BlockList } = require('node:net');
+const { isIP, BlockList } = net;
 
 const PORT = Number(process.env.PORT || 10000);
 const ALLOWED_ORIGIN = process.env.ALLOWED_ORIGIN || '*';
@@ -18,6 +22,9 @@ const YOUTUBE_ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const VLC_UA = 'VLC/3.0.20 LibVLC/3.0.20';
 const COOKIES_PATH = '/tmp/yt-cookies.txt';
 const BGUTIL_URL = process.env.BGUTIL_URL || 'http://127.0.0.1:4416';
+const WARP_PROXY_HOST = '127.0.0.1';
+const WARP_PROXY_PORT = Number(process.env.WARP_PROXY_PORT || 8118);
+const WARP_PROXY_URL = process.env.YT_PROXY_URL || `http://${WARP_PROXY_HOST}:${WARP_PROXY_PORT}`;
 
 function loadCookiesFile() {
   const raw = process.env.YT_COOKIES_TXT || process.env.COOKIES_TXT || '';
@@ -73,6 +80,22 @@ async function assertSafeUrl(raw) {
   return parsed.href;
 }
 
+function checkTcpOpen(host, port, timeoutMs = 800) {
+  return new Promise(resolve => {
+    const sock = net.connect({ host, port });
+    let done = false;
+    const finish = ok => {
+      if (done) return;
+      done = true;
+      try { sock.destroy(); } catch {}
+      resolve(ok);
+    };
+    sock.setTimeout(timeoutMs, () => finish(false));
+    sock.on('connect', () => finish(true));
+    sock.on('error', () => finish(false));
+  });
+}
+
 function checkBgutil() {
   return new Promise(resolve => {
     const req = http.get(`${BGUTIL_URL}/ping`, { timeout: 1200 }, r => {
@@ -82,6 +105,135 @@ function checkBgutil() {
     req.on('error', () => resolve(false));
     req.on('timeout', () => { req.destroy(); resolve(false); });
   });
+}
+
+// Pure Node.js HTTP CONNECT proxy fetch (zero dependencies, works with usque WARP proxy on 127.0.0.1:8118)
+function proxyRequestOnce(targetUrl, { method = 'GET', headers = {}, body = null, timeoutMs = 9000, readBody = true } = {}, proxyUrl = '') {
+  if (!proxyUrl) {
+    return (async () => {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+      try {
+        const r = await fetch(targetUrl, { method, headers, body, redirect: 'manual', signal: ctrl.signal });
+        const text = readBody ? await r.text() : '';
+        if (!readBody) { try { await r.body?.cancel(); } catch {} }
+        return { status: r.status, ok: r.status >= 200 && r.status < 300, location: r.headers.get('location') || '', text };
+      } finally {
+        clearTimeout(timer);
+      }
+    })();
+  }
+
+  return new Promise((resolve, reject) => {
+    const tUrl = new URL(targetUrl);
+    const pUrl = new URL(proxyUrl);
+    const isHttps = tUrl.protocol === 'https:';
+    const targetPort = Number(tUrl.port) || (isHttps ? 443 : 80);
+    const proxyPort = Number(pUrl.port) || 8118;
+    const reqHeaders = { Host: tUrl.host, Connection: 'close', ...headers };
+    const bodyBuf = body != null ? (Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8')) : null;
+    if (bodyBuf && !Object.keys(reqHeaders).some(k => k.toLowerCase() === 'content-length')) {
+      reqHeaders['Content-Length'] = String(bodyBuf.length);
+    }
+
+    let settled = false;
+    let connectReq = null;
+    let innerReq = null;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) {
+        try { connectReq?.destroy(); } catch {}
+        try { innerReq?.destroy(); } catch {}
+        reject(err);
+      } else {
+        resolve(val);
+      }
+    };
+    const timer = setTimeout(() => finish(new Error('proxy_timeout')), timeoutMs);
+
+    if (!isHttps) {
+      innerReq = http.request({
+        host: pUrl.hostname,
+        port: proxyPort,
+        method,
+        path: tUrl.href,
+        headers: reqHeaders
+      }, res => {
+        if (!readBody) {
+          res.resume();
+          return finish(null, { status: res.statusCode || 0, ok: res.statusCode >= 200 && res.statusCode < 300, location: res.headers.location || '', text: '' });
+        }
+        const chunks = [];
+        res.on('data', c => chunks.push(c));
+        res.on('end', () => finish(null, { status: res.statusCode || 0, ok: res.statusCode >= 200 && res.statusCode < 300, location: res.headers.location || '', text: Buffer.concat(chunks).toString('utf8') }));
+        res.on('error', e => finish(e));
+      });
+      innerReq.on('error', e => finish(e));
+      if (bodyBuf) innerReq.write(bodyBuf);
+      innerReq.end();
+      return;
+    }
+
+    connectReq = http.request({
+      host: pUrl.hostname,
+      port: proxyPort,
+      method: 'CONNECT',
+      path: `${tUrl.hostname}:${targetPort}`,
+      headers: { Host: `${tUrl.hostname}:${targetPort}` }
+    });
+    connectReq.on('connect', (cRes, socket) => {
+      if (cRes.statusCode !== 200) {
+        socket.destroy();
+        return finish(new Error(`proxy_connect_${cRes.statusCode}`));
+      }
+      const tlsSock = tls.connect({ socket, servername: tUrl.hostname, ALPNProtocols: ['http/1.1'] });
+      innerReq = https.request({
+        createConnection: () => tlsSock,
+        hostname: tUrl.hostname,
+        port: targetPort,
+        path: tUrl.pathname + tUrl.search,
+        method,
+        headers: reqHeaders
+      }, res => {
+        if (!readBody) {
+          res.destroy();
+          return finish(null, { status: res.statusCode || 0, ok: res.statusCode >= 200 && res.statusCode < 300, location: res.headers.location || '', text: '' });
+        }
+        const chunks = [];
+        res.on('data', c => chunks.push(c));
+        res.on('end', () => finish(null, { status: res.statusCode || 0, ok: res.statusCode >= 200 && res.statusCode < 300, location: res.headers.location || '', text: Buffer.concat(chunks).toString('utf8') }));
+        res.on('error', e => finish(e));
+      });
+      innerReq.on('error', e => finish(e));
+      if (bodyBuf) innerReq.write(bodyBuf);
+      innerReq.end();
+    });
+    connectReq.on('error', e => finish(e));
+    connectReq.end();
+  });
+}
+
+async function proxyFetch(targetUrl, opts = {}, proxyUrl = '', maxRedirects = 4) {
+  let currentUrl = targetUrl;
+  let method = opts.method || 'GET';
+  let body = opts.body ?? null;
+  for (let i = 0; i <= maxRedirects; i++) {
+    const r = await proxyRequestOnce(currentUrl, { ...opts, method, body }, proxyUrl);
+    if ([301, 302, 303, 307, 308].includes(r.status) && r.location) {
+      currentUrl = new URL(r.location, currentUrl).href;
+      if (r.status === 303) { method = 'GET'; body = null; }
+      continue;
+    }
+    return r;
+  }
+  throw new Error('too_many_redirects');
+}
+
+async function getActiveYtProxy() {
+  const up = await checkTcpOpen(WARP_PROXY_HOST, WARP_PROXY_PORT, 600);
+  return up ? WARP_PROXY_URL : '';
 }
 
 async function fetchBgutilPot(contentBinding = '') {
@@ -154,13 +306,12 @@ function appendPotToUrl(urlStr, poToken) {
   }
 }
 
-function pickInnertubeStreams(streamingData, { clientName, ua, poToken = '', maxHeight = 720, title = '', duration = 0, isLive = false } = {}) {
+function pickInnertubeStreams(streamingData, { clientName, ua, poToken = '', proxyUrl = '', maxHeight = 720, title = '', duration = 0, isLive = false } = {}) {
   if (!streamingData) return null;
   const adaptive = Array.isArray(streamingData.adaptiveFormats) ? streamingData.adaptiveFormats : [];
   const muxed = Array.isArray(streamingData.formats) ? streamingData.formats : [];
   const headers = ua ? { 'User-Agent': ua } : {};
 
-  // 1) Prefer H.264 (avc1) + AAC (mp4a) split streams for zero-transcode Canvas copy!
   const h264Videos = adaptive
     .filter(f => f.url && /video\/mp4/i.test(f.mimeType || '') && /avc1/i.test(f.mimeType || ''))
     .filter(f => (f.height || 0) <= maxHeight)
@@ -180,6 +331,7 @@ function pickInnertubeStreams(streamingData, { clientName, ua, poToken = '', max
     return {
       client: `node:${clientName}`,
       mode: 'split',
+      proxyUrl,
       videoUrl: appendPotToUrl(v.url, poToken),
       audioUrl: appendPotToUrl(a.url, poToken),
       videoUa: ua,
@@ -199,7 +351,6 @@ function pickInnertubeStreams(streamingData, { clientName, ua, poToken = '', max
     };
   }
 
-  // 2) Muxed MP4 fallback
   const bestMuxed = muxed
     .filter(f => f.url && /video\/mp4/i.test(f.mimeType || ''))
     .sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bitrate || 0) - (a.bitrate || 0))[0];
@@ -208,6 +359,7 @@ function pickInnertubeStreams(streamingData, { clientName, ua, poToken = '', max
     return {
       client: `node:${clientName}`,
       mode: 'muxed',
+      proxyUrl,
       videoUrl: appendPotToUrl(bestMuxed.url, poToken),
       audioUrl: null,
       videoUa: ua,
@@ -227,11 +379,11 @@ function pickInnertubeStreams(streamingData, { clientName, ua, poToken = '', max
     };
   }
 
-  // 3) HLS manifest fallback (e.g. iOS / live streams)
   if (streamingData.hlsManifestUrl) {
     return {
       client: `node:${clientName}`,
       mode: 'muxed',
+      proxyUrl,
       videoUrl: streamingData.hlsManifestUrl,
       audioUrl: null,
       videoUa: ua,
@@ -290,19 +442,6 @@ const NODE_INNERTUBE_CLIENTS = [
     }
   },
   {
-    name: 'MWEB_POT',
-    usePot: true,
-    xname: '2',
-    xver: '2.20250312.01.00',
-    ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_3_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1',
-    client: {
-      clientName: 'MWEB',
-      clientVersion: '2.20250312.01.00',
-      hl: 'en',
-      gl: 'US'
-    }
-  },
-  {
     name: 'ANDROID_VR_POT',
     usePot: true,
     xname: '28',
@@ -321,34 +460,32 @@ const NODE_INNERTUBE_CLIENTS = [
     }
   },
   {
-    name: 'TVHTML5_POT',
+    name: 'MWEB_POT',
     usePot: true,
-    xname: '7',
-    xver: '7.20250312.16.00',
-    ua: 'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version',
+    xname: '2',
+    xver: '2.20250312.01.00',
+    ua: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_3_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1',
     client: {
-      clientName: 'TVHTML5',
-      clientVersion: '7.20250312.16.00',
+      clientName: 'MWEB',
+      clientVersion: '2.20250312.01.00',
       hl: 'en',
       gl: 'US'
     }
   }
 ];
 
-async function resolveNodeClient(videoId, spec, potData = null) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 7000);
+async function resolveNodeClient(videoId, spec, potData = null, proxyUrl = '') {
   try {
     const visitorData = potData?.contentBinding || '';
     const poToken = spec.usePot ? (potData?.poToken || '') : '';
     const clientObj = { ...spec.client, ...(visitorData ? { visitorData } : {}) };
-    const body = {
+    const body = JSON.stringify({
       videoId,
       context: { client: clientObj },
       contentCheckOk: true,
       racyCheckOk: true,
       ...(poToken ? { serviceIntegrityDimensions: { poToken } } : {})
-    };
+    });
     const headers = {
       'Content-Type': 'application/json',
       'User-Agent': spec.ua,
@@ -357,14 +494,15 @@ async function resolveNodeClient(videoId, spec, potData = null) {
       'Origin': 'https://www.youtube.com',
       ...(visitorData ? { 'X-Goog-Visitor-Id': visitorData } : {})
     };
-    const r = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+    const r = await proxyFetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
       method: 'POST',
       headers,
-      body: JSON.stringify(body),
-      signal: ctrl.signal
-    });
+      body,
+      timeoutMs: 8000,
+      readBody: true
+    }, proxyUrl);
     if (!r.ok) return { ok: false, error: `innertube_http_${r.status}` };
-    const j = await r.json();
+    const j = JSON.parse(r.text);
     const status = j?.playabilityStatus?.status || 'UNKNOWN';
     const reason = j?.playabilityStatus?.reason || '';
     if (status !== 'OK' && !j?.streamingData) {
@@ -374,6 +512,7 @@ async function resolveNodeClient(videoId, spec, potData = null) {
       clientName: spec.name,
       ua: spec.ua,
       poToken,
+      proxyUrl,
       maxHeight: 720,
       title: j?.videoDetails?.title || '',
       duration: Number(j?.videoDetails?.lengthSeconds || 0) || 0,
@@ -383,23 +522,20 @@ async function resolveNodeClient(videoId, spec, potData = null) {
     return { ok: true, status, info };
   } catch (e) {
     return { ok: false, error: sanitizeDetail(e.message) };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
-// Single combined yt-dlp fallback: 1 Python startup instead of 5 sequential ones!
 const YTDLP_STRATEGIES = [
   {
     name: 'ytdlp:multi_pot',
-    clients: 'mweb,web_safari,ios,android_vr',
+    clients: 'ios,mweb,web_safari,android_vr',
     usePot: true,
     timeoutMs: 42000,
     format: 'bestvideo[vcodec^=avc1][height<=720]+bestaudio[acodec^=mp4a]/best[protocol*=m3u8][height<=720]/best[vcodec^=avc1][acodec!=none][height<=720]/best[height<=720]/best'
   }
 ];
 
-function resolveYtdlp(videoId, strat) {
+function resolveYtdlp(videoId, strat, proxyUrl = '') {
   return new Promise((resolve, reject) => {
     const args = [
       '--no-playlist',
@@ -407,6 +543,7 @@ function resolveYtdlp(videoId, strat) {
       '--js-runtimes', 'node',
       '--extractor-args', `youtube:player_client=${strat.clients}`
     ];
+    if (proxyUrl) args.push('--proxy', proxyUrl);
     if (strat.usePot) {
       args.push('--extractor-args', `youtubepot-bgutilhttp:base_url=${BGUTIL_URL}`);
     }
@@ -422,6 +559,7 @@ function resolveYtdlp(videoId, strat) {
           return resolve({
             client: strat.name,
             mode: 'split',
+            proxyUrl,
             videoUrl: req[0].url,
             audioUrl: req[1].url,
             videoUa: req[0].http_headers?.['User-Agent'] || info.http_headers?.['User-Agent'] || '',
@@ -443,6 +581,7 @@ function resolveYtdlp(videoId, strat) {
         return resolve({
           client: strat.name,
           mode: 'muxed',
+          proxyUrl,
           videoUrl: info.url,
           audioUrl: null,
           videoUa: info.http_headers?.['User-Agent'] || '',
@@ -467,20 +606,14 @@ function resolveYtdlp(videoId, strat) {
   });
 }
 
-async function testStreamUrl(url, headers = {}) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 7000);
+async function testStreamUrl(url, headers = {}, proxyUrl = '') {
   try {
     const reqHeaders = { ...headers };
     if (!/\.m3u8/i.test(url)) reqHeaders.Range = 'bytes=0-1023';
-    const r = await fetch(url, { headers: reqHeaders, redirect: 'follow', signal: ctrl.signal });
-    const ok = r.status >= 200 && r.status < 300;
-    try { await r.body?.cancel(); } catch {}
-    return { ok, status: r.status };
+    const r = await proxyFetch(url, { method: 'GET', headers: reqHeaders, timeoutMs: 7000, readBody: false }, proxyUrl);
+    return { ok: r.ok, status: r.status };
   } catch (e) {
     return { ok: false, status: 0, err: e.message };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -489,23 +622,23 @@ async function resolveWorkingYouTube(videoId) {
   if (cached && cached.exp > Date.now()) return cached.info;
 
   const log = [];
-  const potData = await fetchBgutilPot();
+  const [proxyUrl, potData] = await Promise.all([getActiveYtProxy(), fetchBgutilPot()]);
 
-  // Tier 1: Pure Node.js Innertube (<1-2s!)
+  // Tier 1: Pure Node.js Innertube via Cloudflare WARP (<1-2s!)
   for (const spec of NODE_INNERTUBE_CLIENTS) {
-    const res = await resolveNodeClient(videoId, spec, potData);
+    const res = await resolveNodeClient(videoId, spec, potData, proxyUrl);
     if (!res.ok || !res.info?.videoUrl) {
       log.push(`${spec.name}:${sanitizeDetail(res.error || 'no_url').slice(0, 80)}`);
       continue;
     }
     const info = res.info;
-    const probe = await testStreamUrl(info.videoUrl, info.videoHeaders);
+    const probe = await testStreamUrl(info.videoUrl, info.videoHeaders, proxyUrl);
     if (!probe.ok) {
       log.push(`${spec.name}(${info.formatId}):http_${probe.status}`);
       continue;
     }
     if (info.audioUrl) {
-      const ap = await testStreamUrl(info.audioUrl, info.audioHeaders);
+      const ap = await testStreamUrl(info.audioUrl, info.audioHeaders, proxyUrl);
       if (!ap.ok) {
         log.push(`${spec.name}(audio):http_${ap.status}`);
         continue;
@@ -516,18 +649,18 @@ async function resolveWorkingYouTube(videoId) {
     return info;
   }
 
-  // Tier 2: Combined yt-dlp fallback (only if Node Innertube failed)
+  // Tier 2: Combined yt-dlp fallback via Cloudflare WARP
   for (const strat of YTDLP_STRATEGIES) {
     try {
-      const info = await resolveYtdlp(videoId, strat);
+      const info = await resolveYtdlp(videoId, strat, proxyUrl);
       if (!info?.videoUrl) { log.push(`${strat.name}:no_url`); continue; }
-      const probe = await testStreamUrl(info.videoUrl, info.videoHeaders);
+      const probe = await testStreamUrl(info.videoUrl, info.videoHeaders, proxyUrl);
       if (!probe.ok) {
         log.push(`${strat.name}(${info.formatId}):http_${probe.status}`);
         continue;
       }
       if (info.audioUrl) {
-        const ap = await testStreamUrl(info.audioUrl, info.audioHeaders);
+        const ap = await testStreamUrl(info.audioUrl, info.audioHeaders, proxyUrl);
         if (!ap.ok) {
           log.push(`${strat.name}(audio):http_${ap.status}`);
           continue;
@@ -563,6 +696,7 @@ function buildYouTubeFfmpegArgs(info, { start = 0, format = 'ts', doTranscode = 
 
   const pushInput = (url, ua, hdrObj, isHls) => {
     if (start > 0 && !info.isLive) args.push('-ss', String(start));
+    if (info.proxyUrl) args.push('-http_proxy', info.proxyUrl);
     if (ua) args.push('-user_agent', ua);
     const hdrStr = formatFfmpegHeaders(hdrObj);
     if (hdrStr) args.push('-headers', hdrStr);
@@ -671,12 +805,13 @@ const server = http.createServer(async (req, res) => {
 
   const u = new URL(req.url, `http://localhost:${PORT}`);
   if (u.pathname === '/' || u.pathname === '/health') {
-    const bgutilUp = await checkBgutil();
+    const [bgutilUp, warpUp] = await Promise.all([checkBgutil(), checkTcpOpen(WARP_PROXY_HOST, WARP_PROXY_PORT, 600)]);
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({
       ok: true,
-      engine: 'veyra-relay-render-v6',
+      engine: 'veyra-relay-render-v7',
       formats: ['ts', 'mp4'],
+      warpUp,
       bgutilUp,
       poTokenReady: Boolean(cachedPot && cachedPot.exp > Date.now()),
       cookiesLoaded: Boolean(activeCookiesFile)
@@ -694,12 +829,13 @@ const server = http.createServer(async (req, res) => {
   const transcode = u.searchParams.get('transcode') === '1';
 
   if (type === 'health') {
-    const bgutilUp = await checkBgutil();
+    const [bgutilUp, warpUp] = await Promise.all([checkBgutil(), checkTcpOpen(WARP_PROXY_HOST, WARP_PROXY_PORT, 600)]);
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify({
       ok: true,
-      engine: 'veyra-relay-render-v6',
+      engine: 'veyra-relay-render-v7',
       formats: ['ts', 'mp4'],
+      warpUp,
       bgutilUp,
       poTokenReady: Boolean(cachedPot && cachedPot.exp > Date.now()),
       cookiesLoaded: Boolean(activeCookiesFile)
@@ -710,6 +846,14 @@ const server = http.createServer(async (req, res) => {
   if (type === 'yt-probe') {
     const videoId = (u.searchParams.get('videoId') || 'jNQXAC9IVRw').trim();
     const runYtdlp = u.searchParams.get('ytdlp') === '1';
+    const proxyUrl = await getActiveYtProxy();
+    let warpTrace = '';
+    if (proxyUrl) {
+      try {
+        const tr = await proxyFetch('https://cloudflare.com/cdn-cgi/trace', { timeoutMs: 5000, readBody: true }, proxyUrl);
+        warpTrace = (tr.text.match(/(?:warp|ip|loc)=.*/g) || []).join(' ');
+      } catch (e) { warpTrace = 'err:' + e.message; }
+    }
     const tPot = Date.now();
     const potData = await fetchBgutilPot();
     const potMs = Date.now() - tPot;
@@ -717,10 +861,10 @@ const server = http.createServer(async (req, res) => {
     const results = [];
     for (const spec of NODE_INNERTUBE_CLIENTS) {
       const t0 = Date.now();
-      const r = await resolveNodeClient(videoId, spec, potData);
+      const r = await resolveNodeClient(videoId, spec, potData, proxyUrl);
       if (r.ok && r.info?.videoUrl) {
-        const vp = await testStreamUrl(r.info.videoUrl, r.info.videoHeaders);
-        const ap = r.info.audioUrl ? await testStreamUrl(r.info.audioUrl, r.info.audioHeaders) : null;
+        const vp = await testStreamUrl(r.info.videoUrl, r.info.videoHeaders, proxyUrl);
+        const ap = r.info.audioUrl ? await testStreamUrl(r.info.audioUrl, r.info.audioHeaders, proxyUrl) : null;
         results.push({
           client: `node:${spec.name}`,
           ms: Date.now() - t0,
@@ -740,9 +884,9 @@ const server = http.createServer(async (req, res) => {
       for (const strat of YTDLP_STRATEGIES) {
         const t0 = Date.now();
         try {
-          const info = await resolveYtdlp(videoId, strat);
-          const vp = info.videoUrl ? await testStreamUrl(info.videoUrl, info.videoHeaders) : { ok: false, status: -1 };
-          const ap = info.audioUrl ? await testStreamUrl(info.audioUrl, info.audioHeaders) : null;
+          const info = await resolveYtdlp(videoId, strat, proxyUrl);
+          const vp = info.videoUrl ? await testStreamUrl(info.videoUrl, info.videoHeaders, proxyUrl) : { ok: false, status: -1 };
+          const ap = info.audioUrl ? await testStreamUrl(info.audioUrl, info.audioHeaders, proxyUrl) : null;
           results.push({
             client: strat.name,
             ms: Date.now() - t0,
@@ -763,6 +907,8 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({
       ok: results.some(r => r.ok),
       videoId,
+      warpUp: Boolean(proxyUrl),
+      warpTrace,
       pot: { ok: Boolean(potData?.poToken), ms: potMs, hasBinding: Boolean(potData?.contentBinding) },
       results
     }));
@@ -785,6 +931,7 @@ const server = http.createServer(async (req, res) => {
           videoId,
           client: info.client,
           mode: info.mode,
+          viaWarp: Boolean(info.proxyUrl),
           formatId: info.formatId,
           vcodec: info.vcodec,
           acodec: info.acodec,
@@ -792,7 +939,7 @@ const server = http.createServer(async (req, res) => {
           title: info.title,
           duration: info.duration,
           isLive: info.isLive,
-          source: 'veyra-relay-render-v6'
+          source: 'veyra-relay-render-v7'
         }));
         return;
       }
@@ -859,8 +1006,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`Veyra Relay Server v6 listening on 0.0.0.0:${PORT}`);
-  // Pre-warm bgutil PO-token shortly after boot so first YouTube play is instant
+  console.log(`Veyra Relay Server v7 (WARP + bgutil) listening on 0.0.0.0:${PORT}`);
   setTimeout(() => {
     fetchBgutilPot().then(p => {
       console.log(`[bgutil] warm-up poToken: ${p ? 'READY' : 'unavailable'}`);
